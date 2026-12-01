@@ -1,3 +1,5 @@
+// Asimov's Auditor: moderation bot for r/selfhosted. Every push to main that touches the app is published
+// to Devvit automatically by .github/workflows/publish.yml.
 import { Devvit, type Comment, type Post, type RedditAPIClient } from "@devvit/public-api";
 import { Scope } from "@devvit/protos";
 import { detectUnrenderedMarkdown, isUnrenderedMarkdown } from "./lowEffort";
