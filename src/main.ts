@@ -1,6 +1,7 @@
 import { Devvit, type Comment, type Post, type RedditAPIClient } from "@devvit/public-api";
 import { Scope } from "@devvit/protos";
 import { detectUnrenderedMarkdown, isUnrenderedMarkdown } from "./lowEffort";
+import { isNoAiAnswer } from "./answers";
 
 Devvit.configure({
     redditAPI: true,
@@ -12,13 +13,21 @@ Devvit.configure({
 const AI_ANSWER_TIMEOUT_HOURS = 3;
 
 // Text that identifies the bot's (unanswered) AI question comment. Must stay part of aiQuestionAsk.
-const AI_QUESTION_MARKER = "how AI was used in the creation of your post/project";
+// Older markers are kept so questions posted by earlier versions are still recognized.
+const AI_QUESTION_MARKERS = [
+    "If AI was used to create the project you mention",
+    "how AI was used in the creation of your post/project", // before 0.0.46
+];
+function isAiQuestion(body: string): boolean {
+    return AI_QUESTION_MARKERS.some(marker => body.includes(marker));
+}
 
-const aiQuestionAsk = `Thanks for posting to r/selfhosted. Your post has been temporarily removed. Please reply to this comment explaining how AI was used in the creation of your post/project. Once you reply, your post will be automatically approved. If you don't reply within ${AI_ANSWER_TIMEOUT_HOURS} hours, your post will be removed. To learn more about why this is required, please see our [pinned post](https://www.reddit.com/r/selfhosted/comments/1sey9ch/quarter_2_update_revisiting_rules_again/).`;
-const aiQuestionAnswered = "Expand the replies to this comment to learn how AI was used in this post/project.";
+const aiQuestionAsk = `Thanks for posting to r/selfhosted. Your post has been temporarily removed until you reply to this comment. If AI was used to create the project you mention, or to write this post, please reply here explaining how. Otherwise, please reply "No AI". Once you reply, your post will be approved automatically. If you don't reply within ${AI_ANSWER_TIMEOUT_HOURS} hours, your post will be removed. To learn more about why this is required, please see our [pinned post](https://www.reddit.com/r/selfhosted/comments/1sey9ch/quarter_2_update_revisiting_rules_again/).`;
+const aiQuestionAnswered = "OP has replied below about whether and how AI was used in this post/project.";
+const aiQuestionNoAi = "OP stated that no AI was used for this post/project.";
 const aiQuestionExpired = `This question wasn't answered within ${AI_ANSWER_TIMEOUT_HOURS} hours.`;
 const aiQuestionWithdrawn = "This question no longer applies because the post was removed for breaking a rule.";
-const aiNoAnswerMsg = `Thanks for posting to r/selfhosted. Your post has been removed because you didn't explain how AI was used in the creation of your post/project within ${AI_ANSWER_TIMEOUT_HOURS} hours. You're welcome to post it again as long as it complies with all of our rules. Just make sure to reply to the bot's question when you do. To learn more about why this is required, please see our [pinned post](https://www.reddit.com/r/selfhosted/comments/1sey9ch/quarter_2_update_revisiting_rules_again/).`;
+const aiNoAnswerMsg = `Thanks for posting to r/selfhosted. Your post has been removed because you didn't reply to the bot's question about AI use within ${AI_ANSWER_TIMEOUT_HOURS} hours. You're welcome to post it again as long as it complies with all of our rules. Just make sure to reply to the bot's question when you do. To learn more about why this is required, please see our [pinned post](https://www.reddit.com/r/selfhosted/comments/1sey9ch/quarter_2_update_revisiting_rules_again/).`;
 // Text that identifies the bot's "waiting for manual review" notice. Must stay part of reviewPendingMsg.
 const REVIEW_PENDING_MARKER = "will be reviewed by a moderator in due course";
 const reviewPendingMsg = `Thanks for your reply! Your post (or your reply) was caught by Reddit's filters, so it can't be approved automatically. It is now in the mod queue and ${REVIEW_PENDING_MARKER}. This can take a while, so please don't repost it in the meantime. This comment will be removed once your post has been approved.`;
@@ -361,12 +370,13 @@ Devvit.addSchedulerJob({
 });
 
 // The bot's top-level comments on a post that contain the given marker text
-async function findBotComments(reddit: RedditAPIClient, postId: string, appUsername: string, marker: string): Promise<Comment[]> {
+async function findBotComments(reddit: RedditAPIClient, postId: string, appUsername: string, marker: string | string[]): Promise<Comment[]> {
+    const markers = Array.isArray(marker) ? marker : [marker];
     const comments = await withRetry("getComments", () => reddit.getComments({ postId: postId as `t3_${string}`, limit: 100, sort: "old" }).all());
     return comments.filter(c =>
         c.parentId.startsWith("t3_") &&
         c.authorName.toLowerCase() === appUsername &&
-        c.body.includes(marker));
+        markers.some(m => c.body.includes(m)));
 }
 
 // Tell OP that the post is waiting in the mod queue (posted once per post). Deleted again by the
@@ -420,15 +430,22 @@ async function handleOpAnswer(
         console.log(`[POST APPROVED] Post ${post.id} successfully approved.`);
     }
 
-    // Update and lock the bot's comment
-    await withRetry("botComment.edit", () => botComment.edit({ text: aiQuestionAnswered }));
+    // Update and lock the bot's comment. A plain "No AI" answer is summarized in the bot's comment and the reply
+    // itself is hidden (removed), so readers don't have to expand the replies to find out that no AI was used.
+    const noAi = isNoAiAnswer(opReply.body);
+    await withRetry("botComment.edit", () => botComment.edit({ text: noAi ? aiQuestionNoAi : aiQuestionAnswered }));
     await withRetry("botComment.lock", () => botComment.lock());
     await withRetry("botComment.approve", () => botComment.approve());
-    console.log(`[COMMENT LOCKED] Bot comment updated and locked.`);
+    console.log(`[COMMENT LOCKED] Bot comment updated (${noAi ? "no AI" : "AI explanation"}) and locked.`);
 
     await withRetry("opReply.lock", () => opReply.lock());
-    await withRetry("opReply.approve", () => opReply.approve());
-    console.log(`[OP REPLY LOCKED] OP's reply to the bot was locked.`);
+    if (noAi) {
+        await withRetry("opReply.remove", () => opReply.remove());
+        console.log(`[OP REPLY HIDDEN] OP's "No AI" reply was locked and removed.`);
+    } else {
+        await withRetry("opReply.approve", () => opReply.approve());
+        console.log(`[OP REPLY LOCKED] OP's reply to the bot was locked.`);
+    }
 }
 
 // Runs AI_ANSWER_TIMEOUT_HOURS after the AI question was asked. Removes the post for good if OP never answered.
@@ -442,7 +459,7 @@ Devvit.addSchedulerJob({
             const botComment = await withRetry("getCommentById", () => context.reddit.getCommentById(commentId));
 
             // Already answered (comment edited to aiQuestionAnswered), expired, or removed by a mod
-            if (!botComment.body.includes(AI_QUESTION_MARKER)) {
+            if (!isAiQuestion(botComment.body)) {
                 console.log(`[TIMEOUT] Post ${post.id}: AI question was already handled. Nothing to do.`);
                 return;
             }
@@ -601,7 +618,7 @@ Devvit.addTrigger({
                 if (fullComment.parentId.startsWith("t1_")) {
                     const parentComment = await withRetry("getCommentById(parent)", () => context.reddit.getCommentById(fullComment.parentId));
 
-                    if (parentComment.body.includes(AI_QUESTION_MARKER)) {
+                    if (isAiQuestion(parentComment.body)) {
                         // SECURITY: Make sure the parent comment was actually written by this bot.
                         // Otherwise OP could post a comment containing the question text and reply to it to self-approve.
                         const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
@@ -650,7 +667,7 @@ Devvit.addTrigger({
             }
 
             // Removed by the bot: only re-check while it's waiting for the AI answer (not after a rule removal or timeout)
-            const aiQuestions = await findBotComments(context.reddit, post.id, appUsername, AI_QUESTION_MARKER);
+            const aiQuestions = await findBotComments(context.reddit, post.id, appUsername, AI_QUESTION_MARKERS);
             if (removedByBot && aiQuestions.length === 0) return;
 
             if (!(await runRuleChecks(context.reddit, post, event.previousBody ?? ""))) return;
