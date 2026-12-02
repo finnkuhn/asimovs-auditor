@@ -3,10 +3,23 @@
   "name": "asimovs-auditor",
   "blocks": {
     "entry": "src/main.ts",
-    "triggers": ["onPostSubmit", "onCommentSubmit", "onModAction", "onPostUpdate", "onAppInstall", "onAppUpgrade"],
-    "menu": { "enable": false },
-    "forms": { "enable": false },
-    "settings": { "enable": false }
+    "triggers": [
+      "onPostSubmit",
+      "onCommentSubmit",
+      "onModAction",
+      "onPostUpdate",
+      "onAppInstall",
+      "onAppUpgrade"
+    ],
+    "menu": {
+      "enable": false
+    },
+    "forms": {
+      "enable": false
+    },
+    "settings": {
+      "enable": true
+    }
   },
   "scheduler": {
     "tasks": {
@@ -21,7 +34,12 @@
     },
     "http": {
       "enable": true,
-      "domains": ["api.github.com", "gitlab.com", "codeberg.org"]
-    }
+      "domains": [
+        "api.github.com",
+        "gitlab.com",
+        "codeberg.org"
+      ]
+    },
+    "redis": true
   }
 }

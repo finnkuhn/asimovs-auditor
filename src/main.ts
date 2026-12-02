@@ -1,54 +1,43 @@
 // Asimov's Auditor: moderation bot for r/selfhosted. Every push to main that touches the app is published
 // to Devvit automatically by .github/workflows/publish.yml.
-import { Devvit, type Comment, type Post, type RedditAPIClient } from "@devvit/public-api";
+import { Devvit, type Comment, type Post, type RedditAPIClient, type TriggerContext } from "@devvit/public-api";
 import { Scope } from "@devvit/protos";
 import { detectUnrenderedMarkdown, isUnrenderedMarkdown } from "./lowEffort";
 import { isNoAiAnswer } from "./answers";
+import { SETTINGS, loadSettings, type AppSettings } from "./settings";
 
 Devvit.configure({
     redditAPI: true,
     userActions: { scopes: [Scope.SUBMIT_COMMENT] },
-    http: true
+    http: true,
+    redis: true,
 });
 
-// How long OP has to answer the AI question before the post is removed for good
-const AI_ANSWER_TIMEOUT_HOURS = 3;
+// Mod-editable settings: switches, limits, removal reasons and every message the bot posts (see settings.ts)
+Devvit.addSettings(SETTINGS);
 
-// Text that identifies the bot's (unanswered) AI question comment. Must stay part of aiQuestionAsk.
-// Older markers are kept so questions posted by earlier versions are still recognized.
-const AI_QUESTION_MARKERS = [
-    "If AI was used to create the project you mention",
-    "how AI was used in the creation of your post/project", // before 0.0.46
-];
-function isAiQuestion(body: string): boolean {
-    return AI_QUESTION_MARKERS.some(marker => body.includes(marker));
+// The handlers' context, minus the parts that only exist in the UI
+type Ctx = Pick<TriggerContext, "reddit" | "redis" | "settings">;
+
+// Settings are read fresh for every event, so changes apply right away
+function getSettings(ctx: Ctx): Promise<AppSettings> {
+    return loadSettings(ctx.settings);
 }
 
-const aiQuestionAsk = `Thanks for posting to r/selfhosted. Your post has been temporarily removed until you reply to this comment. If AI was used to create the project you mention, or to write this post, please reply here explaining how. Otherwise, please reply "No AI". Once you reply, your post will be approved automatically. If you don't reply within ${AI_ANSWER_TIMEOUT_HOURS} hours, your post will be removed. To learn more about why this is required, please see our [pinned post](https://www.reddit.com/r/selfhosted/comments/1sey9ch/quarter_2_update_revisiting_rules_again/).`;
-const aiQuestionAnswered = "OP has replied below about whether and how AI was used in this post/project.";
-const aiQuestionNoAi = "OP stated that no AI was used for this post/project.";
-const aiQuestionExpired = `This question wasn't answered within ${AI_ANSWER_TIMEOUT_HOURS} hours.`;
-const aiQuestionWithdrawn = "This question no longer applies because the post was removed for breaking a rule.";
-const aiNoAnswerMsg = `Thanks for posting to r/selfhosted. Your post has been removed because you didn't reply to the bot's question about AI use within ${AI_ANSWER_TIMEOUT_HOURS} hours. You're welcome to post it again as long as it complies with all of our rules. Just make sure to reply to the bot's question when you do. To learn more about why this is required, please see our [pinned post](https://www.reddit.com/r/selfhosted/comments/1sey9ch/quarter_2_update_revisiting_rules_again/).`;
-// Text that identifies the bot's "waiting for manual review" notice. Must stay part of reviewPendingMsg.
-const REVIEW_PENDING_MARKER = "will be reviewed by a moderator in due course";
-const reviewPendingMsg = `Thanks for your reply! Your post (or your reply) was caught by Reddit's filters, so it can't be approved automatically. It is now in the mod queue and ${REVIEW_PENDING_MARKER}. This can take a while, so please don't repost it in the meantime. This comment will be removed once your post has been approved.`;
-const projectTooNewMsg =`Thanks for posting to r/selfhosted. Your post has been removed. Please share your project in the [current New Project Megathread](https://www.reddit.com/r/selfhosted/search/?q="New%20Project%20Megathread%20-"&type=posts&sort=new) instead or see rule 6 for more information.`;
-const lowEffortFormattingMsg = `Thanks for posting to r/selfhosted. Your post has been removed as low effort because its formatting is broken: it contains Markdown that wasn't rendered, so things like \`**bold**\` or \`## Heading\` show up as literal asterisks and hashes. This usually happens when AI-generated text is pasted into the default Rich Text editor.
+// --- Tracking the bot's comments ---
+// Since the messages can be changed in the settings, the bot's AI question and review notice are tracked by
+// comment ID in Redis instead of by their text. Keys expire after 30 days.
+const TRACKING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const aiQuestionKey = (commentId: string) => `aiq:${commentId}`;  // "pending" | "done"
+const postQuestionKey = (postId: string) => `aiq_post:${postId}`; // ID of the post's AI question comment
+const reviewNoticeKey = (postId: string) => `notice:${postId}`;   // ID of the post's review notice comment
 
-You're welcome to post it again (as long as it complies with all of our rules) after fixing the formatting. Either:
-
-* click **Markdown Editor** when creating your post and paste your text there, so the Markdown is rendered, or
-* stay in the Rich Text editor, remove the \`*\` and \`#\` characters, and use the editor's formatting buttons instead.
-
-Please check the preview before posting. See Reddit's [Formatting Guide](https://support.reddithelp.com/hc/en-us/articles/360043033952-Formatting-Guide) for more information.`;
-const wednesdayExceptionMsg = `Thanks for posting to r/selfhosted. Your post has been removed. Please check the day of the week and make sure it is Wednesday (see rule 5 for more information).`;
-const appStoreLinkMsg = `Thanks for posting to r/selfhosted. Your post has been removed because it links to an app store (App Store / Google Play). Posts like this are only allowed on Wednesdays, so please post it again on a Wednesday (see rule 5 for more information).`;
-
-// Post flair template IDs that are only allowed on Wednesdays (in addition to any flair containing "Wednesday Exception")
-const WEDNESDAY_ONLY_FLAIR_IDS = [
-    "587d404a-7e68-11e9-bd12-0eb480af1d48", // Personal Dashboard
+// Texts of comments posted before the IDs were tracked (up to 0.0.47), so those are still recognized
+const LEGACY_AI_QUESTION_MARKERS = [
+    "If AI was used to create the project you mention",
+    "how AI was used in the creation of your post/project",
 ];
+const LEGACY_REVIEW_PENDING_MARKER = "will be reviewed by a moderator in due course";
 
 // removedByCategory values for posts held by a filter and waiting in the mod queue (not removed by a person):
 // "reddit" = Reddit's spam / reputation filters, "automod_filtered" = AutoModerator `action: filter`
@@ -165,8 +154,8 @@ function repoApiUrl(repo: RepoRef): string {
     }
 }
 
-// Is the repo younger than 3 months? Returns "rate_limited" when the host stops answering.
-async function isRepoTooNew(repo: RepoRef): Promise<boolean | "rate_limited"> {
+// Is the repo younger than `minMonths`? Returns "rate_limited" when the host stops answering.
+async function isRepoTooNew(repo: RepoRef, minMonths: number): Promise<boolean | "rate_limited"> {
     const name = `${repo.host} repo ${repo.path}`;
     try {
         const response = await fetch(repoApiUrl(repo), {
@@ -180,10 +169,10 @@ async function isRepoTooNew(repo: RepoRef): Promise<boolean | "rate_limited"> {
             const data = await response.json();
             if (data.created_at) {
                 const createdAt = new Date(data.created_at);
-                const threeMonthsAgo = new Date();
-                threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
+                const minCreatedAt = new Date();
+                minCreatedAt.setMonth(minCreatedAt.getMonth() - minMonths);
 
-                if (createdAt > threeMonthsAgo) {
+                if (createdAt > minCreatedAt) {
                     console.log(`[REPO CHECK] ${name} is too new (${data.created_at}).`);
                     return true;
                 }
@@ -230,8 +219,9 @@ async function removeForRule(
 // The rule checks (Wednesday-only content, broken AI formatting, too-new GitHub/GitLab/Codeberg repo). Removes the post and returns
 // true if one of them fails. When `previousBody` is given (the post was edited), only content that is new in the
 // edit is checked, so a moderator's earlier approval of the existing content isn't undone.
-async function runRuleChecks(reddit: RedditAPIClient, post: Post, previousBody?: string): Promise<boolean> {
+async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previousBody?: string): Promise<boolean> {
     const isEdit = previousBody !== undefined;
+    const { texts, enabled, reasons } = config;
     const body = post.body ?? "";
     const bodyHtml = post.bodyHtml ?? "";
 
@@ -240,10 +230,11 @@ async function runRuleChecks(reddit: RedditAPIClient, post: Post, previousBody?:
     // and to posts linking to the Apple App Store / Google Play
     const flairText = post.flair?.text?.toLowerCase() || "";
     const flairTemplateId = post.flair?.templateId || "";
-    const isWednesdayOnlyFlair = !isEdit && (
-        flairText.includes("wednesday exception") ||
-        WEDNESDAY_ONLY_FLAIR_IDS.includes(flairTemplateId));
-    const appStoreLink = [post.url ?? "", body, bodyHtml].some(hasAppStoreLink) && !(isEdit && hasAppStoreLink(previousBody));
+    const isWednesdayOnlyFlair = enabled.enableWednesdayFlairCheck && !isEdit && (
+        config.wednesdayFlairTexts.some(text => flairText.includes(text)) ||
+        config.wednesdayFlairIds.includes(flairTemplateId));
+    const appStoreLink = enabled.enableAppStoreCheck &&
+        [post.url ?? "", body, bodyHtml].some(hasAppStoreLink) && !(isEdit && hasAppStoreLink(previousBody));
 
     // --- 3. GITHUB / GITLAB / CODEBERG REPOS (collected here so they can be logged) ---
     // Also scan the rendered HTML, which contains the link target (href) of every link behind text
@@ -256,10 +247,10 @@ async function runRuleChecks(reddit: RedditAPIClient, post: Post, previousBody?:
     if (isWednesdayOnlyFlair || appStoreLink) {
         if (!isWednesdaySomewhere()) {
             const reason = isWednesdayOnlyFlair ? `Wednesday-only flair ("${post.flair?.text ?? ""}")` : "app store link";
-            await removeForRule(reddit, post, {
-                reasonId: "b82f1872-23b1-468e-8b5d-d2514110fcc2",
+            await removeForRule(ctx.reddit, post, {
+                reasonId: reasons.reasonWednesday,
                 modNote: `Not Wednesday anywhere, ${reason}${isEdit ? " (added in edit)" : ""}`,
-                message: isWednesdayOnlyFlair ? wednesdayExceptionMsg : appStoreLinkMsg,
+                message: isWednesdayOnlyFlair ? texts.wednesdayExceptionMsg : texts.appStoreLinkMsg,
                 log: `${reason} posted outside Wednesday${isEdit ? " (added in edit)" : ""}.`,
             });
             return true;
@@ -270,33 +261,34 @@ async function runRuleChecks(reddit: RedditAPIClient, post: Post, previousBody?:
     // --- 2. LOW EFFORT CHECK: AI-formatted text with unrendered markdown (literal **bold** / ## headings) ---
     const markdown = detectUnrenderedMarkdown(body, bodyHtml);
     const wasAlreadyBroken = isEdit && isUnrenderedMarkdown(detectUnrenderedMarkdown(previousBody, undefined));
-    if (isUnrenderedMarkdown(markdown) && !wasAlreadyBroken) {
-        await removeForRule(reddit, post, {
-            reasonId: "736f99f9-fcef-49b3-8078-ef9ab306c34f", // Low effort
+    if (enabled.enableFormattingCheck && isUnrenderedMarkdown(markdown) && !wasAlreadyBroken) {
+        await removeForRule(ctx.reddit, post, {
+            reasonId: reasons.reasonLowEffort,
             modNote: `Unrendered markdown (${markdown.bold}x **, ${markdown.headings}x #)${isEdit ? " after edit" : ""}`,
-            message: lowEffortFormattingMsg,
+            message: texts.lowEffortFormattingMsg,
             log: `low effort, unrendered markdown (bold: ${markdown.bold}, headings: ${markdown.headings})${isEdit ? " after edit" : ""}.`,
         });
         return true;
     }
 
     // --- 3. REPO AGE CHECK (GitHub / GitLab / Codeberg) ---
+    if (!enabled.enableRepoAgeCheck) return false;
     if (allRepos.length > 0) {
         console.log(`[REPO CHECK] Found ${allRepos.length} unique ${isEdit ? "new " : ""}repo links to check.`);
     }
     const rateLimitedHosts = new Set<RepoHost>();
     for (const repo of allRepos) {
         if (rateLimitedHosts.has(repo.host)) continue;
-        const tooNew = await isRepoTooNew(repo);
+        const tooNew = await isRepoTooNew(repo, config.minRepoAgeMonths);
         if (tooNew === "rate_limited") {
             rateLimitedHosts.add(repo.host);
             continue;
         }
         if (tooNew) {
-            await removeForRule(reddit, post, {
-                reasonId: "015176e6-83e3-4b30-8258-47fbb4d2ed16",
-                modNote: `${repo.host} project too new (< 3 months)${isEdit ? ", added in edit" : ""}`,
-                message: projectTooNewMsg,
+            await removeForRule(ctx.reddit, post, {
+                reasonId: reasons.reasonRepoTooNew,
+                modNote: `${repo.host} project too new (< ${config.minRepoAgeMonths} months)${isEdit ? ", added in edit" : ""}`,
+                message: texts.projectTooNewMsg,
                 log: `${repo.host} project ${repo.path} too new${isEdit ? " (added in edit)" : ""}.`,
             });
             return true;
@@ -334,7 +326,13 @@ Devvit.addSchedulerJob({
             }
 
             // Rule checks (Wednesday-only content, broken formatting, too-new GitHub/GitLab/Codeberg repo)
-            if (await runRuleChecks(context.reddit, post)) return; // EXIT EARLY: Don't ask the AI question if removed
+            const config = await getSettings(context);
+            if (await runRuleChecks(context, config, post)) return; // EXIT EARLY: Don't ask the AI question if removed
+
+            if (!config.enabled.enableAiQuestion) {
+                console.log(`[AI QUESTION OFF] Post ${post.id} passed the rule checks; the AI question is turned off in the settings.`);
+                return;
+            }
 
             // --- AI QUESTION CHECK (Runs only if the rule checks pass) ---
             if (isFiltered) {
@@ -345,10 +343,12 @@ Devvit.addSchedulerJob({
                 console.log(`[POST REMOVED] Post ${post.id} removed pending AI explanation.`);
             }
 
+            const hours = config.aiAnswerTimeoutHours;
             const comment = await context.reddit.submitComment({
                 id: post.id,
-                text: aiQuestionAsk,
+                text: config.texts.aiQuestionAsk,
             });
+            await trackAiQuestion(context, post.id, comment.id);
 
             await withRetry("comment.distinguish", () => comment.distinguish(true));
             console.log(`[COMMENT PINNED] Pinned comment added to post ${post.id}`);
@@ -357,10 +357,10 @@ Devvit.addSchedulerJob({
             try {
                 await context.scheduler.runJob({
                     name: 'ai_answer_timeout',
-                    data: { postId: post.id, commentId: comment.id },
-                    runAt: new Date(Date.now() + AI_ANSWER_TIMEOUT_HOURS * 60 * 60 * 1000),
+                    data: { postId: post.id, commentId: comment.id, hours },
+                    runAt: new Date(Date.now() + hours * 60 * 60 * 1000),
                 });
-                console.log(`[TIMEOUT SCHEDULED] Post ${post.id} will be removed in ${AI_ANSWER_TIMEOUT_HOURS}h if OP doesn't answer.`);
+                console.log(`[TIMEOUT SCHEDULED] Post ${post.id} will be removed in ${hours}h if OP doesn't answer.`);
             } catch (e) {
                 console.error(`[ERROR] Failed to schedule ai_answer_timeout for ${post.id}:`, e);
             }
@@ -371,9 +371,9 @@ Devvit.addSchedulerJob({
     }
 });
 
-// The bot's top-level comments on a post that contain the given marker text
-async function findBotComments(reddit: RedditAPIClient, postId: string, appUsername: string, marker: string | string[]): Promise<Comment[]> {
-    const markers = Array.isArray(marker) ? marker : [marker];
+// The bot's top-level comments on a post that contain one of the given texts (used for comments posted
+// before their IDs were tracked in Redis)
+async function findBotComments(reddit: RedditAPIClient, postId: string, appUsername: string, markers: string[]): Promise<Comment[]> {
     const comments = await withRetry("getComments", () => reddit.getComments({ postId: postId as `t3_${string}`, limit: 100, sort: "old" }).all());
     return comments.filter(c =>
         c.parentId.startsWith("t3_") &&
@@ -381,12 +381,74 @@ async function findBotComments(reddit: RedditAPIClient, postId: string, appUsern
         markers.some(m => c.body.includes(m)));
 }
 
+// Remember the bot's AI question comment, so it's recognized whatever its text is
+async function trackAiQuestion(ctx: Ctx, postId: string, commentId: string): Promise<void> {
+    const expiration = new Date(Date.now() + TRACKING_TTL_MS);
+    try {
+        await ctx.redis.set(aiQuestionKey(commentId), "pending", { expiration });
+        await ctx.redis.set(postQuestionKey(postId), commentId, { expiration });
+    } catch (e) {
+        console.error(`[REDIS ERROR] Failed to track AI question ${commentId} on ${postId}:`, e);
+    }
+}
+
+// Mark the AI question as handled (answered, expired or withdrawn), so a later reply does nothing
+async function closeAiQuestion(ctx: Ctx, commentId: string): Promise<void> {
+    try {
+        await ctx.redis.set(aiQuestionKey(commentId), "done", { expiration: new Date(Date.now() + TRACKING_TTL_MS) });
+    } catch (e) {
+        console.error(`[REDIS ERROR] Failed to close AI question ${commentId}:`, e);
+    }
+}
+
+// Is this the bot's AI question, still waiting for OP's answer? (The caller checks that the bot wrote it.)
+async function isPendingAiQuestion(ctx: Ctx, comment: Comment): Promise<boolean> {
+    const state = await ctx.redis.get(aiQuestionKey(comment.id));
+    if (state) return state === "pending";
+    // Not tracked: posted before 0.0.48, recognized by its (unedited) text
+    return LEGACY_AI_QUESTION_MARKERS.some(marker => comment.body.includes(marker));
+}
+
+// The post's AI question, if it's still waiting for OP's answer
+async function getPendingAiQuestions(ctx: Ctx, postId: string, appUsername: string): Promise<Comment[]> {
+    const commentId = await ctx.redis.get(postQuestionKey(postId));
+    const candidates = commentId
+        ? [await withRetry("getCommentById", () => ctx.reddit.getCommentById(commentId))]
+        : await findBotComments(ctx.reddit, postId, appUsername, LEGACY_AI_QUESTION_MARKERS);
+    const pending: Comment[] = [];
+    for (const comment of candidates) {
+        if (await isPendingAiQuestion(ctx, comment)) pending.push(comment);
+    }
+    return pending;
+}
+
+// The bot's "waiting for manual review" notice(s) on a post
+async function getReviewNotices(ctx: Ctx, postId: string, appUsername: string): Promise<Comment[]> {
+    const commentId = await ctx.redis.get(reviewNoticeKey(postId));
+    if (commentId) return [await withRetry("getCommentById", () => ctx.reddit.getCommentById(commentId))];
+    return findBotComments(ctx.reddit, postId, appUsername, [LEGACY_REVIEW_PENDING_MARKER]);
+}
+
+async function deleteReviewNotices(ctx: Ctx, postId: string, appUsername: string, reason: string): Promise<void> {
+    try {
+        for (const notice of await getReviewNotices(ctx, postId, appUsername)) {
+            await withRetry("notice.delete", () => notice.delete());
+            console.log(`[REVIEW NOTICE REMOVED] Post ${postId}: ${reason}; deleted notice ${notice.id}.`);
+        }
+    } catch (e) {
+        console.error(`[ERROR] Failed to delete the review notice on ${postId}:`, e);
+    }
+    await ctx.redis.del(reviewNoticeKey(postId));
+}
+
 // Tell OP that the post is waiting in the mod queue (posted once per post). Deleted again by the
 // ModAction trigger as soon as the post gets approved.
-async function postReviewPendingNotice(reddit: RedditAPIClient, post: Post, appUsername: string): Promise<void> {
+async function postReviewPendingNotice(ctx: Ctx, post: Post, appUsername: string): Promise<void> {
     try {
-        if ((await findBotComments(reddit, post.id, appUsername, REVIEW_PENDING_MARKER)).length > 0) return;
-        const notice = await reddit.submitComment({ id: post.id, text: reviewPendingMsg });
+        if ((await getReviewNotices(ctx, post.id, appUsername)).length > 0) return;
+        const { texts } = await getSettings(ctx);
+        const notice = await ctx.reddit.submitComment({ id: post.id, text: texts.reviewPendingMsg });
+        await ctx.redis.set(reviewNoticeKey(post.id), notice.id, { expiration: new Date(Date.now() + TRACKING_TTL_MS) });
         await withRetry("notice.distinguish", () => notice.distinguish(false));
         await withRetry("notice.lock", () => notice.lock());
         await withRetry("notice.approve", () => notice.approve()); // Keep it out of the mod queue
@@ -400,7 +462,7 @@ async function postReviewPendingNotice(reddit: RedditAPIClient, post: Post, appU
 // mark the question as answered, and lock both comments. Used by the CommentSubmit trigger and as a fallback
 // by the timeout job (e.g. when processing the reply failed because of a Reddit API error).
 async function handleOpAnswer(
-    reddit: RedditAPIClient,
+    ctx: Ctx,
     post: Post,
     botComment: Comment,
     opReply: Comment,
@@ -413,7 +475,7 @@ async function handleOpAnswer(
     // don't approve anything. Leave the reply and the post removed for manual review.
     if (opReply.isSpam() || opReply.isRemoved() || replyFlaggedSpam) {
         console.log(`[NOT APPROVED] OP's reply ${opReply.id} was filtered/removed. Leaving post ${post.id} and the reply for manual review.`);
-        await postReviewPendingNotice(reddit, post, appUsername);
+        await postReviewPendingNotice(ctx, post, appUsername);
         return;
     }
 
@@ -423,7 +485,7 @@ async function handleOpAnswer(
     const removedByOtherMod = post.isRemoved() && typeof post.removedBy === "string" && post.removedBy !== "" && post.removedBy.toLowerCase() !== appUsername;
     if (post.isSpam() || (post.removedByCategory && post.removedByCategory !== 'moderator')) {
         console.log(`[NOT APPROVED] Post ${post.id} was caught by Reddit's filters (spam: ${post.isSpam()}, Category: ${post.removedByCategory}, removedBy: ${post.removedBy ?? "none"}). Leaving it for manual review.`);
-        await postReviewPendingNotice(reddit, post, appUsername);
+        await postReviewPendingNotice(ctx, post, appUsername);
     } else if (removedByOtherMod) {
         console.log(`[NOT APPROVED] Post ${post.id} was removed by u/${post.removedBy}, not the bot. Leaving it for manual review.`);
     } else {
@@ -435,7 +497,9 @@ async function handleOpAnswer(
     // Update and lock the bot's comment. A plain "No AI" answer is summarized in the bot's comment and the reply
     // itself is hidden (removed), so readers don't have to expand the replies to find out that no AI was used.
     const noAi = isNoAiAnswer(opReply.body);
-    await withRetry("botComment.edit", () => botComment.edit({ text: noAi ? aiQuestionNoAi : aiQuestionAnswered }));
+    const { texts } = await getSettings(ctx);
+    await withRetry("botComment.edit", () => botComment.edit({ text: noAi ? texts.aiQuestionNoAi : texts.aiQuestionAnswered }));
+    await closeAiQuestion(ctx, botComment.id);
     await withRetry("botComment.lock", () => botComment.lock());
     await withRetry("botComment.approve", () => botComment.approve());
     console.log(`[COMMENT LOCKED] Bot comment updated (${noAi ? "no AI" : "AI explanation"}) and locked.`);
@@ -450,7 +514,7 @@ async function handleOpAnswer(
     }
 }
 
-// Runs AI_ANSWER_TIMEOUT_HOURS after the AI question was asked. Removes the post for good if OP never answered.
+// Runs the configured number of hours after the AI question was asked. Removes the post for good if OP never answered.
 Devvit.addSchedulerJob({
     name: 'ai_answer_timeout',
     onRun: async (event, context) => {
@@ -460,8 +524,8 @@ Devvit.addSchedulerJob({
             const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
             const botComment = await withRetry("getCommentById", () => context.reddit.getCommentById(commentId));
 
-            // Already answered (comment edited to aiQuestionAnswered), expired, or removed by a mod
-            if (!isAiQuestion(botComment.body)) {
+            // Already answered, expired or withdrawn
+            if (!(await isPendingAiQuestion(context, botComment))) {
                 console.log(`[TIMEOUT] Post ${post.id}: AI question was already handled. Nothing to do.`);
                 return;
             }
@@ -474,7 +538,7 @@ Devvit.addSchedulerJob({
             const opReply = replies.find(reply => reply.authorId === post.authorId);
             if (opReply) {
                 console.log(`[TIMEOUT] Post ${post.id}: OP did reply (${opReply.id}) but it wasn't processed yet. Processing it now instead of removing.`);
-                await handleOpAnswer(context.reddit, post, botComment, opReply, appUsername);
+                await handleOpAnswer(context, post, botComment, opReply, appUsername);
                 return;
             }
 
@@ -495,17 +559,21 @@ Devvit.addSchedulerJob({
                 await withRetry("post.remove", () => post.remove());
             }
 
+            const config = await getSettings(context);
+            const texts = config.texts;
+            const hours = typeof event.data?.hours === "number" ? event.data.hours : config.aiAnswerTimeoutHours;
             try {
                 await withRetry("addRemovalNote", () => post.addRemovalNote({
-                    reasonId: "", // No removal reason configured for this yet
-                    modNote: `No answer to AI question within ${AI_ANSWER_TIMEOUT_HOURS}h [Asimov's Auditor]`
+                    reasonId: config.reasons.reasonNoAnswer,
+                    modNote: `No answer to AI question within ${hours}h [Asimov's Auditor]`
                 }));
             } catch (e) {
                 console.error(`[MOD NOTE ERROR] Failed to add removal note for ${post.id}:`, e);
             }
 
             // Expire the question so a late reply can't approve the post
-            await withRetry("botComment.edit", () => botComment.edit({ text: aiQuestionExpired }));
+            await withRetry("botComment.edit", () => botComment.edit({ text: texts.aiQuestionExpired }));
+            await closeAiQuestion(context, botComment.id);
             await withRetry("botComment.lock", () => botComment.lock());
             // Approve so the edited comment doesn't show up in (or is cleared from) the mod queue
             await withRetry("botComment.approve", () => botComment.approve());
@@ -513,13 +581,13 @@ Devvit.addSchedulerJob({
             // New comment (instead of an edit) so OP gets notified
             const comment = await context.reddit.submitComment({
                 id: post.id,
-                text: aiNoAnswerMsg,
+                text: texts.aiNoAnswerMsg,
             });
             await withRetry("comment.distinguish", () => comment.distinguish(true));
             await withRetry("comment.lock", () => comment.lock());
             await withRetry("comment.approve", () => comment.approve()); // Keep it out of the mod queue
 
-            console.log(`[POST REMOVED] Post ${post.id} removed: AI question not answered within ${AI_ANSWER_TIMEOUT_HOURS}h.`);
+            console.log(`[POST REMOVED] Post ${post.id} removed: AI question not answered within ${hours}h.`);
         } catch (error) {
             console.error(`[ERROR] in ai_answer_timeout:`, error);
         }
@@ -539,6 +607,7 @@ Devvit.addSchedulerJob({
     name: 'queue_cleanup',
     onRun: async (_event, context) => {
         try {
+            if (!(await getSettings(context)).enabled.enableQueueCleanup) return;
             const subreddit = await withRetry("getCurrentSubreddit", () => context.reddit.getCurrentSubreddit());
             const queue = await withRetry("getModQueue", () => subreddit.getModQueue({ type: "all", limit: 100 }).all());
             for (const item of queue.filter(isRemovedByReddit)) {
@@ -620,17 +689,12 @@ Devvit.addTrigger({
                 if (fullComment.parentId.startsWith("t1_")) {
                     const parentComment = await withRetry("getCommentById(parent)", () => context.reddit.getCommentById(fullComment.parentId));
 
-                    if (isAiQuestion(parentComment.body)) {
-                        // SECURITY: Make sure the parent comment was actually written by this bot.
-                        // Otherwise OP could post a comment containing the question text and reply to it to self-approve.
-                        const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
-                        const appUsername = appUser.username.toLowerCase();
-                        if (parentComment.authorName.toLowerCase() !== appUsername) {
-                            console.log(`[IGNORED] Comment ${parentComment.id} contains the AI question but was not written by the bot (author: ${parentComment.authorName}).`);
-                            return;
-                        }
-
-                        await handleOpAnswer(context.reddit, post, parentComment, fullComment, appUsername, commentEvent.spam);
+                    // SECURITY: Only the bot's own AI question counts. Otherwise OP could post a comment
+                    // containing the question text and reply to it to self-approve.
+                    const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
+                    const appUsername = appUser.username.toLowerCase();
+                    if (parentComment.authorName.toLowerCase() === appUsername && await isPendingAiQuestion(context, parentComment)) {
+                        await handleOpAnswer(context, post, parentComment, fullComment, appUsername, commentEvent.spam);
                     }
                 }
             }
@@ -655,6 +719,8 @@ Devvit.addTrigger({
             if ((post.body ?? "") === (event.previousBody ?? "")) return;
             // Edits right after posting are picked up by delayed_post_check itself (it reads the post 5s after submit)
             if (Date.now() - post.createdAt.getTime() < 60 * 1000) return;
+            const config = await getSettings(context);
+            if (!config.enabled.enableEditRechecks) return;
 
             const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
             const appUsername = appUser.username.toLowerCase();
@@ -669,20 +735,19 @@ Devvit.addTrigger({
             }
 
             // Removed by the bot: only re-check while it's waiting for the AI answer (not after a rule removal or timeout)
-            const aiQuestions = await findBotComments(context.reddit, post.id, appUsername, AI_QUESTION_MARKERS);
+            const aiQuestions = await getPendingAiQuestions(context, post.id, appUsername);
             if (removedByBot && aiQuestions.length === 0) return;
 
-            if (!(await runRuleChecks(context.reddit, post, event.previousBody ?? ""))) return;
+            if (!(await runRuleChecks(context, config, post, event.previousBody ?? ""))) return;
 
             // The post is gone for good now: answering the AI question must no longer approve it
             for (const question of aiQuestions) {
-                await withRetry("aiQuestion.edit", () => question.edit({ text: aiQuestionWithdrawn }));
+                await withRetry("aiQuestion.edit", () => question.edit({ text: config.texts.aiQuestionWithdrawn }));
+                await closeAiQuestion(context, question.id);
                 await withRetry("aiQuestion.lock", () => question.lock());
                 await withRetry("aiQuestion.approve", () => question.approve());
             }
-            for (const notice of await findBotComments(context.reddit, post.id, appUsername, REVIEW_PENDING_MARKER)) {
-                await withRetry("notice.delete", () => notice.delete());
-            }
+            await deleteReviewNotices(context, post.id, appUsername, "removed after an edit");
         } catch (error) {
             console.error(`[ERROR] Failed to process PostUpdate for ${postId}:`, error);
         }
@@ -699,11 +764,7 @@ Devvit.addTrigger({
 
         try {
             const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
-            const notices = await findBotComments(context.reddit, postId, appUser.username.toLowerCase(), REVIEW_PENDING_MARKER);
-            for (const notice of notices) {
-                await withRetry("notice.delete", () => notice.delete());
-                console.log(`[REVIEW NOTICE REMOVED] Post ${postId} was approved by u/${event.moderator?.name ?? "unknown"}; deleted notice ${notice.id}.`);
-            }
+            await deleteReviewNotices(context, postId, appUser.username.toLowerCase(), `approved by u/${event.moderator?.name ?? "unknown"}`);
         } catch (error) {
             console.error(`[ERROR] Failed to process ModAction for ${postId}:`, error);
         }
