@@ -17,7 +17,7 @@ Devvit.configure({
 Devvit.addSettings(SETTINGS);
 
 // The handlers' context, minus the parts that only exist in the UI
-type Ctx = Pick<TriggerContext, "reddit" | "redis" | "settings">;
+type Ctx = Pick<TriggerContext, "reddit" | "redis" | "settings" | "scheduler">;
 
 // Settings are read fresh for every event, so changes apply right away
 function getSettings(ctx: Ctx): Promise<AppSettings> {
@@ -31,6 +31,10 @@ const TRACKING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const aiQuestionKey = (commentId: string) => `aiq:${commentId}`;  // "pending" | "done"
 const postQuestionKey = (postId: string) => `aiq_post:${postId}`; // ID of the post's AI question comment
 const reviewNoticeKey = (postId: string) => `notice:${postId}`;   // ID of the post's review notice comment
+const reapproveKey = (postId: string) => `reapprove:${postId}`;   // set while the bot's approval may still need a recheck
+
+// How long after approving a post the bot checks that the approval stuck (see verify_approval)
+const VERIFY_APPROVAL_DELAY_MS = 2 * 60 * 1000;
 
 // Texts of comments posted before the IDs were tracked (up to 0.0.47), so those are still recognized
 const LEGACY_AI_QUESTION_MARKERS = [
@@ -192,10 +196,12 @@ async function isRepoTooNew(repo: RepoRef, minMonths: number): Promise<boolean |
 
 // Remove a post for breaking a rule: removal reason + mod note, and a distinguished, locked comment explaining why
 async function removeForRule(
-    reddit: RedditAPIClient,
+    ctx: Ctx,
     post: Post,
     rule: { reasonId: string, modNote: string, message: string, log: string },
 ): Promise<void> {
+    // A rule removal is deliberate: verify_approval must not undo it
+    await ctx.redis.del(reapproveKey(post.id));
     await withRetry("post.remove", () => post.remove());
 
     try {
@@ -209,7 +215,7 @@ async function removeForRule(
         console.error(`[MOD NOTE ERROR] Failed to add removal note for ${post.id}:`, e);
     }
 
-    const comment = await reddit.submitComment({ id: post.id, text: rule.message });
+    const comment = await ctx.reddit.submitComment({ id: post.id, text: rule.message });
     await withRetry("comment.distinguish", () => comment.distinguish(true));
     await withRetry("comment.lock", () => comment.lock()); // Lock the comment so users can't reply to it
     await withRetry("comment.approve", () => comment.approve()); // Keep it out of the mod queue
@@ -247,7 +253,7 @@ async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previous
     if (isWednesdayOnlyFlair || appStoreLink) {
         if (!isWednesdaySomewhere()) {
             const reason = isWednesdayOnlyFlair ? `Wednesday-only flair ("${post.flair?.text ?? ""}")` : "app store link";
-            await removeForRule(ctx.reddit, post, {
+            await removeForRule(ctx, post, {
                 reasonId: reasons.reasonWednesday,
                 modNote: `Not Wednesday anywhere, ${reason}${isEdit ? " (added in edit)" : ""}`,
                 message: isWednesdayOnlyFlair ? texts.wednesdayExceptionMsg : texts.appStoreLinkMsg,
@@ -262,7 +268,7 @@ async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previous
     const markdown = detectUnrenderedMarkdown(body, bodyHtml);
     const wasAlreadyBroken = isEdit && isUnrenderedMarkdown(detectUnrenderedMarkdown(previousBody, undefined));
     if (enabled.enableFormattingCheck && isUnrenderedMarkdown(markdown) && !wasAlreadyBroken) {
-        await removeForRule(ctx.reddit, post, {
+        await removeForRule(ctx, post, {
             reasonId: reasons.reasonLowEffort,
             modNote: `Unrendered markdown (${markdown.bold}x **, ${markdown.headings}x #)${isEdit ? " after edit" : ""}`,
             message: texts.lowEffortFormattingMsg,
@@ -285,7 +291,7 @@ async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previous
             continue;
         }
         if (tooNew) {
-            await removeForRule(ctx.reddit, post, {
+            await removeForRule(ctx, post, {
                 reasonId: reasons.reasonRepoTooNew,
                 modNote: `${repo.host} project too new (< ${config.minRepoAgeMonths} months)${isEdit ? ", added in edit" : ""}`,
                 message: texts.projectTooNewMsg,
@@ -492,6 +498,7 @@ async function handleOpAnswer(
         // Safe to approve
         await withRetry("post.approve", () => post.approve());
         console.log(`[POST APPROVED] Post ${post.id} successfully approved.`);
+        await scheduleApprovalCheck(ctx, post.id);
     }
 
     // Update and lock the bot's comment. A plain "No AI" answer is summarized in the bot's comment and the reply
@@ -513,6 +520,45 @@ async function handleOpAnswer(
         console.log(`[OP REPLY LOCKED] OP's reply to the bot was locked.`);
     }
 }
+
+// When OP answers within seconds, Reddit can apply the bot's earlier "remove" after its "approve", leaving the post
+// removed (seen on 1yjwegm). So a couple of minutes after approving, check that the approval stuck.
+async function scheduleApprovalCheck(ctx: Ctx, postId: string): Promise<void> {
+    try {
+        await ctx.redis.set(reapproveKey(postId), "1", { expiration: new Date(Date.now() + 60 * 60 * 1000) });
+        await ctx.scheduler.runJob({
+            name: 'verify_approval',
+            data: { postId },
+            runAt: new Date(Date.now() + VERIFY_APPROVAL_DELAY_MS),
+        });
+    } catch (e) {
+        console.error(`[ERROR] Failed to schedule verify_approval for ${postId}:`, e);
+    }
+}
+
+Devvit.addSchedulerJob({
+    name: 'verify_approval',
+    onRun: async (event, context) => {
+        const postId = event.data!.postId as string;
+        try {
+            // Cleared by a rule removal in the meantime (e.g. after an edit): leave the post removed
+            if (!(await context.redis.get(reapproveKey(postId)))) return;
+            await context.redis.del(reapproveKey(postId));
+
+            const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
+            const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
+            const removedByBot = post.isRemoved() && (post.removedBy ?? "").toLowerCase() === appUser.username.toLowerCase();
+            if (!removedByBot) {
+                console.log(`[APPROVAL OK] Post ${postId} is still approved (removed: ${post.isRemoved()}, removedBy: ${post.removedBy ?? "none"}, category: ${post.removedByCategory ?? "none"}).`);
+                return;
+            }
+            await withRetry("post.approve", () => post.approve());
+            console.log(`[RE-APPROVED] Post ${postId} was removed by the bot after its approval (remove/approve race). Approved it again.`);
+        } catch (error) {
+            console.error(`[ERROR] in verify_approval for ${postId}:`, error);
+        }
+    }
+});
 
 // Runs the configured number of hours after the AI question was asked. Removes the post for good if OP never answered.
 Devvit.addSchedulerJob({
