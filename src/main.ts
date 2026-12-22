@@ -33,6 +33,11 @@ const aiQuestionKey = (commentId: string) => `aiq:${commentId}`;  // "pending" |
 const postQuestionKey = (postId: string) => `aiq_post:${postId}`; // ID of the post's AI question comment
 const reviewNoticeKey = (postId: string) => `notice:${postId}`;   // ID of the post's review notice comment
 const reapproveKey = (postId: string) => `reapprove:${postId}`;   // set while the bot's approval may still need a recheck
+const earlyEditKey = (postId: string) => `early_edit:${postId}`;  // the original body (JSON) while early_edit_check is scheduled
+
+// Edits in a post's first minute are checked together once that minute is over, so the check can't collide with
+// delayed_post_check, which may still be running
+const EARLY_EDIT_MS = 60 * 1000;
 
 // How long after approving a post the bot checks that the approval stuck (see verify_approval)
 const VERIFY_APPROVAL_DELAY_MS = 2 * 60 * 1000;
@@ -839,6 +844,81 @@ Devvit.addTrigger({
     }
 });
 
+// Run the rule checks again on whatever was added since `previousBody`. The caller checks that the post isn't exempt.
+async function recheckEditedPost(ctx: Ctx, config: AppSettings, post: Post, previousBody: string): Promise<void> {
+    const appUser = await withRetry("getAppUser", () => ctx.reddit.getAppUser());
+    const appUsername = appUser.username.toLowerCase();
+
+    // Leave posts alone that were deleted, removed by Reddit admins, or removed by a human moderator
+    const isFiltered = FILTER_REMOVAL_CATEGORIES.includes(post.removedByCategory ?? "");
+    if (["deleted", "author", "content_takedown"].includes(post.removedByCategory ?? "")) return;
+    const removedByBot = post.isRemoved() && (post.removedBy ?? "").toLowerCase() === appUsername;
+    if (post.isRemoved() && !isFiltered && !removedByBot) {
+        console.log(`[EDIT SKIPPED] Post ${post.id} was removed by u/${post.removedBy ?? "unknown"}. Not interacting.`);
+        return;
+    }
+
+    // Removed by the bot: only re-check while it's waiting for the AI answer (not after a rule removal or timeout)
+    const aiQuestions = await getPendingAiQuestions(ctx, post.id, appUsername);
+    if (removedByBot && aiQuestions.length === 0) return;
+
+    if (!(await runRuleChecks(ctx, config, post, previousBody))) return;
+
+    // The post is gone for good now: answering the AI question must no longer approve it
+    for (const question of aiQuestions) {
+        await closeAiQuestion(ctx, question.id);
+        await bestEffort("aiQuestion.edit", () => question.edit({ text: config.texts.aiQuestionWithdrawn }));
+        await bestEffort("aiQuestion.lock", () => question.lock());
+        await bestEffort("aiQuestion.approve", () => question.approve());
+    }
+    await deleteReviewNotices(ctx, post.id, appUsername, "removed after an edit");
+}
+
+// Check an edit from the post's first minute later. Only the first edit schedules the job: it compares the original
+// body with the body at that time, so it covers all edits until then.
+async function scheduleEarlyEditCheck(ctx: Ctx, post: Post, previousBody: string): Promise<void> {
+    await ctx.redis.set(earlyEditKey(post.id), JSON.stringify(previousBody), { nx: true, expiration: new Date(Date.now() + 10 * 60 * 1000) });
+    try {
+        await ctx.scheduler.runJob({
+            name: 'early_edit_check',
+            data: { postId: post.id },
+            runAt: new Date(post.createdAt.getTime() + EARLY_EDIT_MS + 5000),
+        });
+        console.log(`[EARLY EDIT] Post ${post.id} was edited in its first minute. Checking it again after that.`);
+    } catch (e) {
+        await ctx.redis.del(earlyEditKey(post.id)); // so the next edit is checked
+        throw e;
+    }
+}
+
+Devvit.addSchedulerJob({
+    name: 'early_edit_check',
+    onRun: async (event, context) => {
+        const postId = event.data!.postId as string;
+        try {
+            const saved = await context.redis.get(earlyEditKey(postId));
+            if (!saved) return;
+            // Deleted before the post is loaded: edits from now on are checked by the trigger again
+            await context.redis.del(earlyEditKey(postId));
+
+            const previousBody = JSON.parse(saved) as string;
+            const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
+            if ((post.body ?? "") === previousBody) return;
+            const config = await getSettings(context);
+            if (!config.enabled.enableEditRechecks) return;
+            // Posts by apps never get here (see PostUpdate), but the flair may be new
+            const exempt = getExemption(post, config);
+            if (exempt) {
+                console.log(`[EDIT SKIPPED] Post ${post.id} is exempt: ${exempt}.`);
+                return;
+            }
+            await recheckEditedPost(context, config, post, previousBody);
+        } catch (error) {
+            console.error(`[ERROR] in early_edit_check for ${postId}:`, error);
+        }
+    }
+});
+
 // 4. TRIGGER: When a post is edited, run the rule checks again on whatever the edit added
 // (e.g. a link to a brand-new GitHub repo added after the bot's first check)
 Devvit.addTrigger({
@@ -851,8 +931,6 @@ Devvit.addTrigger({
             const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
             // Only body edits matter (title and links can't be edited)
             if ((post.body ?? "") === (event.previousBody ?? "")) return;
-            // Edits right after posting are picked up by delayed_post_check itself (it reads the post 5s after submit)
-            if (Date.now() - post.createdAt.getTime() < 60 * 1000) return;
             const config = await getSettings(context);
             if (!config.enabled.enableEditRechecks) return;
             const accountType = event.author?.accountType;
@@ -862,32 +940,14 @@ Devvit.addTrigger({
                 return;
             }
 
-            const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
-            const appUsername = appUser.username.toLowerCase();
-
-            // Leave posts alone that were deleted, removed by Reddit admins, or removed by a human moderator
-            const isFiltered = FILTER_REMOVAL_CATEGORIES.includes(post.removedByCategory ?? "");
-            if (["deleted", "author", "content_takedown"].includes(post.removedByCategory ?? "")) return;
-            const removedByBot = post.isRemoved() && (post.removedBy ?? "").toLowerCase() === appUsername;
-            if (post.isRemoved() && !isFiltered && !removedByBot) {
-                console.log(`[EDIT SKIPPED] Post ${post.id} was removed by u/${post.removedBy ?? "unknown"}. Not interacting.`);
+            // An early edit is still waiting for its check, which will cover this edit too
+            if (await context.redis.get(earlyEditKey(post.id))) return;
+            const previousBody = event.previousBody ?? "";
+            if (Date.now() - post.createdAt.getTime() < EARLY_EDIT_MS) {
+                await scheduleEarlyEditCheck(context, post, previousBody);
                 return;
             }
-
-            // Removed by the bot: only re-check while it's waiting for the AI answer (not after a rule removal or timeout)
-            const aiQuestions = await getPendingAiQuestions(context, post.id, appUsername);
-            if (removedByBot && aiQuestions.length === 0) return;
-
-            if (!(await runRuleChecks(context, config, post, event.previousBody ?? ""))) return;
-
-            // The post is gone for good now: answering the AI question must no longer approve it
-            for (const question of aiQuestions) {
-                await closeAiQuestion(context, question.id);
-                await bestEffort("aiQuestion.edit", () => question.edit({ text: config.texts.aiQuestionWithdrawn }));
-                await bestEffort("aiQuestion.lock", () => question.lock());
-                await bestEffort("aiQuestion.approve", () => question.approve());
-            }
-            await deleteReviewNotices(context, post.id, appUsername, "removed after an edit");
+            await recheckEditedPost(context, config, post, previousBody);
         } catch (error) {
             console.error(`[ERROR] Failed to process PostUpdate for ${postId}:`, error);
         }
