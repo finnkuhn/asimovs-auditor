@@ -9,6 +9,7 @@
     "dev": "dotenv -e .env -- devvit playtest",
     "login": "devvit login",
     "launch": "devvit publish",
+    "test": "node --experimental-strip-types --test \"test/*.test.ts\"",
     "type-check": "tsc -p ."
   },
   "dependencies": {

@@ -1,4 +1,4 @@
-# Type-checks pull requests. Runs without any secrets, so it's safe for pull requests from forks
+# Type-checks and tests pull requests. Runs without any secrets, so it's safe for pull requests from forks
 # (GitHub asks you to approve the run for first-time contributors).
 
 name: Check
@@ -26,3 +26,6 @@ jobs:
 
       - name: Type-check
         run: npx tsc -p .
+
+      - name: Test
+        run: npm test

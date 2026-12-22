@@ -55,7 +55,13 @@ export const FLAIR_DEFAULTS = {
     wednesdayFlairTexts: "Wednesday Exception",
 };
 
-// Removal reason IDs (from https://developers.reddit.com/apps/removalreasonids). Empty = no removal reason.
+// Posts the bot leaves alone completely (see exempt.ts). Comma-separated lists.
+export const EXEMPT_DEFAULTS = {
+    exemptUsernames: "asimovs-awards",
+    exemptFlairs: "Asimov's Apps",
+};
+
+// Removal reason IDs (from https://developers.reddit.com/apps/removalreasonids). Empty = a normal mod note.
 export const REASON_DEFAULTS = {
     reasonWednesday: "b82f1872-23b1-468e-8b5d-d2514110fcc2",
     reasonLowEffort: "736f99f9-fcef-49b3-8078-ef9ab306c34f",
@@ -70,6 +76,8 @@ export interface AppSettings {
     minRepoAgeMonths: number;
     wednesdayFlairIds: string[];
     wednesdayFlairTexts: string[]; // lowercase
+    exemptUsernames: string[];
+    exemptFlairs: string[]; // names or template IDs
     reasons: Record<ReasonKey, string>;
     texts: Texts;
 }
@@ -110,7 +118,7 @@ function reasonField(name: ReasonKey, label: string): SettingsFormField {
         type: "string",
         name,
         label,
-        helpText: "Removal reason ID (see developers.reddit.com/apps/removalreasonids). Leave empty for no removal reason.",
+        helpText: "Removal reason ID (see developers.reddit.com/apps/removalreasonids). If it's empty or doesn't exist in this subreddit, the bot leaves a normal mod note instead.",
         defaultValue: REASON_DEFAULTS[name],
         onValidate: ({ value }) => (value ?? "").trim() === "" || UUID_RE.test((value ?? "").trim()) ? undefined : "This doesn't look like a removal reason ID.",
     };
@@ -149,6 +157,15 @@ export const SETTINGS: SettingsFormField[] = [
     },
     {
         type: "group",
+        label: "Exempt posts",
+        helpText: "The bot leaves these posts alone: no checks and no AI question. Posts by AutoModerator and by other apps are always exempt.",
+        fields: [
+            { type: "string", name: "exemptUsernames", label: "Exempt accounts", helpText: "Comma-separated usernames. Only needed for apps that aren't recognized as apps automatically.", defaultValue: EXEMPT_DEFAULTS.exemptUsernames },
+            { type: "string", name: "exemptFlairs", label: "Exempt post flairs", helpText: "Comma-separated post flair names or template IDs. These flairs must be mod-only, or anyone could use them to skip all checks. Asimov's Awards uses \"Asimov's Apps\" for winners' posts.", defaultValue: EXEMPT_DEFAULTS.exemptFlairs },
+        ],
+    },
+    {
+        type: "group",
         label: "Removal reasons",
         fields: [
             reasonField("reasonWednesday", "Wednesday-only (flairs and app store links)"),
@@ -174,7 +191,7 @@ export const SETTINGS: SettingsFormField[] = [
         type: "group",
         label: "Messages: removals",
         fields: [
-            textField("projectTooNewMsg", "Project too new", "Repo younger than the minimum repo age."),
+            textField("projectTooNewMsg", "Project too new", "Repo younger than the minimum repo age. Asimov's Awards finds these posts by a phrase in this message: keep \"New Project Megathread\" or \"the project is too new\" in it, or add the new wording in the settings of Asimov's Awards."),
             textField("lowEffortFormattingMsg", "Broken formatting (low effort)", "Literal **bold** or ## headings from unrendered Markdown."),
             textField("wednesdayExceptionMsg", "Wednesday-only flair", "Wednesday-only flair outside Wednesday."),
             textField("appStoreLinkMsg", "App store link", "App Store, TestFlight or Google Play link outside Wednesday."),
@@ -225,6 +242,8 @@ export async function loadSettings(settings: { getAll(): Promise<Record<string, 
         minRepoAgeMonths: num("minRepoAgeMonths", 0, 36),
         wednesdayFlairIds: list(str("wednesdayFlairIds", FLAIR_DEFAULTS.wednesdayFlairIds)),
         wednesdayFlairTexts: list(str("wednesdayFlairTexts", FLAIR_DEFAULTS.wednesdayFlairTexts)).map(t => t.toLowerCase()),
+        exemptUsernames: list(str("exemptUsernames", EXEMPT_DEFAULTS.exemptUsernames)),
+        exemptFlairs: list(str("exemptFlairs", EXEMPT_DEFAULTS.exemptFlairs)),
         reasons,
         texts,
     };
