@@ -5,6 +5,7 @@ import { Scope } from "@devvit/protos";
 import { detectUnrenderedMarkdown, isUnrenderedMarkdown } from "./lowEffort";
 import { isNoAiAnswer } from "./answers";
 import { exemptionReason } from "./exempt";
+import { isWednesdayContentAllowed } from "./schedule";
 import { SETTINGS, loadSettings, type AppSettings } from "./settings";
 
 Devvit.configure({
@@ -57,19 +58,6 @@ const FILTER_REMOVAL_CATEGORIES = ["reddit", "automod_filtered"];
 // approve these, so the bot removes them from the mod queue (see queue_cleanup).
 const REDDIT_TAKEDOWN_CATEGORIES = ["content_takedown", "anti_evil_ops", "community_ops", "copyright_takedown"];
 const QUEUE_CLEANUP_CRON = "*/15 * * * *"; // every 15 minutes
-
-// Helper: Check if it is Wednesday ANYWHERE on Earth
-function isWednesdaySomewhere(): boolean {
-    const now = new Date();
-    const utcDay = now.getUTCDay();   // 0 = Sun, 1 = Mon, 2 = Tue, 3 = Wed, 4 = Thu, 5 = Fri, 6 = Sat
-    const utcHours = now.getUTCHours();
-
-    if (utcDay === 3) return true; // It is currently Wednesday in UTC
-    if (utcDay === 2 && utcHours >= 10) return true; // Wednesday has started in UTC+14 (e.g., Kiribati)
-    if (utcDay === 4 && utcHours < 12) return true; // Wednesday has not yet ended in UTC-12 (e.g., Baker Island)
-    
-    return false;
-}
 
 // Code hosts whose repo age is checked. `path` is "owner/repo" (GitLab may also have subgroups: "group/sub/repo").
 type RepoHost = "GitHub" | "GitLab" | "Codeberg";
@@ -319,7 +307,8 @@ async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previous
     console.log(`[CHECK] Post ${post.id}${isEdit ? " (edited)" : ""}: body ${body.length} chars, ${allRepos.length} ${isEdit ? "new " : ""}repo(s) [${allRepos.map(r => `${r.host}:${r.path}`).join(", ")}], app store link: ${appStoreLink}, flair: "${post.flair?.text ?? ""}".`);
 
     if (isWednesdayOnlyFlair || appStoreLink) {
-        if (!isWednesdaySomewhere()) {
+        // A link added by an edit is fine if the post itself was created on a Wednesday
+        if (!isWednesdayContentAllowed(post.createdAt, new Date())) {
             const reason = isWednesdayOnlyFlair ? `Wednesday-only flair ("${post.flair?.text ?? ""}")` : "app store link";
             await removeForRule(ctx, post, {
                 reasonId: reasons.reasonWednesday,
@@ -329,7 +318,7 @@ async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previous
             });
             return true;
         }
-        console.log(`[WEDNESDAY CHECK] Passed. It is Wednesday somewhere.`);
+        console.log(`[WEDNESDAY CHECK] Passed. The post was created on a Wednesday, or it is Wednesday somewhere right now.`);
     }
 
     // --- 2. LOW EFFORT CHECK: AI-formatted text with unrendered markdown (literal **bold** / ## headings) ---
