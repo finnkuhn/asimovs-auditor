@@ -23,7 +23,7 @@ on:
   workflow_dispatch: # "Run workflow" button, to release a certain version or to retry a failed publish
     inputs:
       version:
-        description: "Version, for example 1.0.0 (empty: the next patch version)"
+        description: "Version, for example 1.0.0 (empty: the one in package.json, or the next patch version if that was released already)"
         type: string
       public:
         description: "Ask Reddit to list it in the App Directory, so any moderator can install it"
@@ -76,6 +76,9 @@ jobs:
           PUBLIC: ${{ inputs.public }}
         run: |
           ARGS=(--bump patch)
+          # A version in package.json that has no release yet is published as it is
+          PACKAGE_VERSION=$(node -p "require('./package.json').version")
+          if [ -z "$WANTED_VERSION" ] && [ -z "$(git ls-remote --tags origin "refs/tags/v$PACKAGE_VERSION")" ]; then WANTED_VERSION=$PACKAGE_VERSION; fi
           if [ -n "$WANTED_VERSION" ]; then ARGS=(--version "$WANTED_VERSION"); fi
           if [ "$PUBLIC" = "true" ]; then ARGS+=(--public); fi
           npx devvit publish "${ARGS[@]}" < /dev/null 2>&1 | tee publish.log

@@ -19,7 +19,7 @@ The scripts call the tools by path instead of by name, because npm can't find th
 
 ## Releases
 
-Every push to `main` that changes the app is published to Devvit as the next patch version. For a certain version, or to list the app publicly, use "Run workflow" on "Publish to Devvit" in GitHub Actions. Installing a version is a separate step:
+Every push to `main` that changes the app is published to Devvit as the next patch version. For a bigger step, set the new version in `package.json`, for example `1.1.0`. To list the app publicly, use "Run workflow" on "Publish to Devvit" in GitHub Actions. Installing a version is a separate step:
 
 ```
 npx devvit install <subreddit> asimovs-auditor@<version>
