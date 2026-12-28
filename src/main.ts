@@ -1,12 +1,13 @@
-// Asimov's Auditor: moderation bot for r/selfhosted. Every push to main that touches the app is published
+// Asimov's Auditor: moderation bot, made for r/selfhosted and set up for other subreddits in its settings. Every push to main that touches the app is published
 // to Devvit automatically by .github/workflows/publish.yml.
 import { Devvit, type Comment, type Post, type RedditAPIClient, type TriggerContext } from "@devvit/public-api";
 import { Scope } from "@devvit/protos";
 import { detectUnrenderedMarkdown, isUnrenderedMarkdown } from "./lowEffort";
 import { isNoAiAnswer } from "./answers";
 import { exemptionReason } from "./exempt";
-import { isWednesdayContentAllowed } from "./schedule";
-import { SETTINGS, loadSettings, type AppSettings } from "./settings";
+import { fillIn, hasFlair, hasLinkTo, plainFlair, unescapeMarkdown } from "./match";
+import { ANYWHERE, isContentAllowed, type Days } from "./schedule";
+import { LINK_DEFAULTS, SETTINGS, loadSettings, type AppSettings, type RepoHost } from "./settings";
 
 Devvit.configure({
     redditAPI: true,
@@ -19,18 +20,19 @@ Devvit.configure({
 Devvit.addSettings(SETTINGS);
 
 // The handlers' context, minus the parts that only exist in the UI
-type Ctx = Pick<TriggerContext, "reddit" | "redis" | "settings" | "scheduler">;
+type Ctx = Pick<TriggerContext, "reddit" | "redis" | "settings" | "scheduler" | "subredditName">;
 
 // Settings are read fresh for every event, so changes apply right away
-function getSettings(ctx: Ctx): Promise<AppSettings> {
-    return loadSettings({ getAll: () => withRetry("settings.getAll", () => ctx.settings.getAll()) });
+async function getSettings(ctx: Ctx): Promise<AppSettings> {
+    const subredditName = ctx.subredditName || await withRetry("getCurrentSubredditName", () => ctx.reddit.getCurrentSubredditName());
+    return loadSettings({ getAll: () => withRetry("settings.getAll", () => ctx.settings.getAll()) }, subredditName);
 }
 
 // --- Tracking the bot's comments ---
 // Since the messages can be changed in the settings, the bot's AI question and review notice are tracked by
 // comment ID in Redis instead of by their text. Keys expire after 30 days.
 const TRACKING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const aiQuestionKey = (commentId: string) => `aiq:${commentId}`;  // "pending" | "done"
+const aiQuestionKey = (commentId: string) => `aiq:${commentId}`;  // "pending" | "pending:up" (the post wasn't removed) | "done"
 const postQuestionKey = (postId: string) => `aiq_post:${postId}`; // ID of the post's AI question comment
 const reviewNoticeKey = (postId: string) => `notice:${postId}`;   // ID of the post's review notice comment
 const reapproveKey = (postId: string) => `reapprove:${postId}`;   // set while the bot's approval may still need a recheck
@@ -60,7 +62,6 @@ const REDDIT_TAKEDOWN_CATEGORIES = ["content_takedown", "anti_evil_ops", "commun
 const QUEUE_CLEANUP_CRON = "*/15 * * * *"; // every 15 minutes
 
 // Code hosts whose repo age is checked. `path` is "owner/repo" (GitLab may also have subgroups: "group/sub/repo").
-type RepoHost = "GitHub" | "GitLab" | "Codeberg";
 interface RepoRef { host: RepoHost, path: string }
 
 // First path segments that are site pages, not users/groups (e.g. "github.com/orgs/foo", "gitlab.com/explore/projects")
@@ -81,9 +82,7 @@ const REPO_HOST_PATTERNS: { host: RepoHost, regex: RegExp }[] = [
 function getRepos(text: string): RepoRef[] {
     if (!text) return [];
 
-    // Undo markdown escaping. Reddit's rich-text editor stores links behind text as
-    // "[text](https://github.com/foo\_bar/baz)", which would otherwise break the match.
-    text = text.replace(/\\([^a-zA-Z0-9\s])/g, "$1");
+    text = unescapeMarkdown(text);
 
     const repos: RepoRef[] = [];
     for (const { host, regex } of REPO_HOST_PATTERNS) {
@@ -103,13 +102,6 @@ function getRepos(text: string): RepoRef[] {
         }
     }
     return repos;
-}
-
-// Helper: Does the text contain a link to the Apple App Store / TestFlight or Google Play?
-function hasAppStoreLink(text: string): boolean {
-    if (!text) return false;
-    text = text.replace(/\\([^a-zA-Z0-9\s])/g, "$1"); // Undo markdown escaping (see getRepos)
-    return /(?<![a-z0-9.-])(?:https?:\/\/)?(?:(?:apps|itunes|testflight)\.apple\.com\/|play\.google\.com\/store\/apps)/i.test(text);
 }
 
 // Deduplicate repos (names are case-insensitive) so an API isn't hit twice for the same repo
@@ -232,9 +224,26 @@ async function isRepoTooNew(repo: RepoRef, minMonths: number): Promise<boolean |
     return false;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// The settings take a removal reason's ID or its title
+async function findRemovalReasonId(ctx: Ctx, post: Post, reason: string): Promise<string | undefined> {
+    if (reason === "" || UUID_RE.test(reason)) return reason || undefined;
+    try {
+        const reasons = await withRetry("getSubredditRemovalReasons", () => ctx.reddit.getSubredditRemovalReasons(post.subredditName));
+        const found = reasons.find(r => r.title.trim().toLowerCase() === reason.toLowerCase());
+        if (!found) console.warn(`[MOD NOTE] There is no removal reason "${reason}" in r/${post.subredditName}.`);
+        return found?.id;
+    } catch (e) {
+        console.error(`[ERROR] Failed to read the removal reasons:`, e);
+        return undefined;
+    }
+}
+
 // Tell the other mods why a post was removed: with the removal reason, or as a normal mod note if there is no removal
 // reason or Reddit rejects it (the IDs are different in every subreddit). Never throws.
-async function leaveRemovalNote(ctx: Ctx, post: Post, reasonId: string, note: string): Promise<void> {
+async function leaveRemovalNote(ctx: Ctx, post: Post, reason: string, note: string): Promise<void> {
+    const reasonId = await findRemovalReasonId(ctx, post, reason);
     const modNote = `${note} [Asimov's Auditor]`;
     if (reasonId) {
         try {
@@ -264,7 +273,7 @@ async function leaveRemovalNote(ctx: Ctx, post: Post, reasonId: string, note: st
 async function removeForRule(
     ctx: Ctx,
     post: Post,
-    rule: { reasonId: string, modNote: string, message: string, log: string },
+    rule: { reason: string, modNote: string, message: string, log: string },
 ): Promise<void> {
     // A rule removal is deliberate: verify_approval must not undo it
     await ctx.redis.del(reapproveKey(post.id));
@@ -275,10 +284,19 @@ async function removeForRule(
     await bestEffort("comment.distinguish", () => comment.distinguish(true));
     await bestEffort("comment.lock", () => comment.lock()); // Lock the comment so users can't reply to it
     await bestEffort("comment.approve", () => comment.approve()); // Keep it out of the mod queue
-    await leaveRemovalNote(ctx, post, rule.reasonId, rule.modNote);
+    await leaveRemovalNote(ctx, post, rule.reason, rule.modNote);
 }
 
-// The rule checks (Wednesday-only content, broken AI formatting, too-new GitHub/GitLab/Codeberg repo). Removes the post and returns
+// For mod notes: "Not Wednesday anywhere", "Not Friday to Sunday"
+function notAllowedNow(days: Days, timeZone: string): string {
+    if (days.matchers.length === 0) return "Never allowed";
+    return `Not ${days.label}${timeZone.toLowerCase() === ANYWHERE ? " anywhere" : ""}`;
+}
+
+const describeLinks = (config: AppSettings) =>
+    config.linkAddresses.join(", ") === LINK_DEFAULTS.appLinkAddresses ? "app store link" : "restricted link";
+
+// The rule checks (flairs and links for certain days, broken AI formatting, too-new GitHub/GitLab/Codeberg repo). Removes the post and returns
 // true if one of them fails. When `previousBody` is given (the post was edited), only content that is new in the
 // edit is checked, so a moderator's earlier approval of the existing content isn't undone.
 async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previousBody?: string): Promise<boolean> {
@@ -287,46 +305,56 @@ async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previous
     const body = post.body ?? "";
     const bodyHtml = post.bodyHtml ?? "";
 
-    // --- 1. WEDNESDAY EXCEPTION CHECK ---
-    // Applies to posts with the "Wednesday Exception" or "Personal Dashboard" flair,
-    // and to posts linking to the Apple App Store / Google Play
-    const flairText = post.flair?.text?.toLowerCase() || "";
-    const flairTemplateId = post.flair?.templateId || "";
-    const isWednesdayOnlyFlair = enabled.enableWednesdayFlairCheck && !isEdit && (
-        config.wednesdayFlairTexts.some(text => flairText.includes(text)) ||
-        config.wednesdayFlairIds.includes(flairTemplateId));
-    const appStoreLink = enabled.enableAppStoreCheck &&
-        [post.url ?? "", body, bodyHtml].some(hasAppStoreLink) && !(isEdit && hasAppStoreLink(previousBody));
+    const now = new Date();
+    const isAllowed = (days: Days) => isContentAllowed(days, post.createdAt, now, config.timeZone);
+
+    // --- 1. FLAIRS AND LINKS FOR CERTAIN DAYS ---
+    // For example posts with the "Wednesday Exception" flair, and posts linking to the Apple App Store / Google Play
+    const flair = post.flair;
+    const flairRules = enabled.enableWednesdayFlairCheck && !isEdit ? config.flairRules.filter(rule => hasFlair(flair, rule.flairs)) : [];
+    const isRestrictedLink = (text: string | undefined) => hasLinkTo(text, config.linkAddresses);
+    const linkDays = enabled.enableAppStoreCheck &&
+        [post.url ?? "", body, bodyHtml].some(isRestrictedLink) && !(isEdit && isRestrictedLink(previousBody)) ? config.linkDays : undefined;
 
     // --- 3. GITHUB / GITLAB / CODEBERG REPOS (collected here so they can be logged) ---
     // Also scan the rendered HTML, which contains the link target (href) of every link behind text
     const oldRepoKeys = new Set(getRepos(previousBody ?? "").map(repoKey));
     const allRepos = dedupeRepos([...getRepos(post.url || ""), ...getRepos(body), ...getRepos(bodyHtml)])
-        .filter(r => !oldRepoKeys.has(repoKey(r)));
+        .filter(r => !oldRepoKeys.has(repoKey(r)) && config.repoHosts.includes(r.host));
 
-    console.log(`[CHECK] Post ${post.id}${isEdit ? " (edited)" : ""}: body ${body.length} chars, ${allRepos.length} ${isEdit ? "new " : ""}repo(s) [${allRepos.map(r => `${r.host}:${r.path}`).join(", ")}], app store link: ${appStoreLink}, flair: "${post.flair?.text ?? ""}".`);
+    console.log(`[CHECK] Post ${post.id}${isEdit ? " (edited)" : ""}: body ${body.length} chars, ${allRepos.length} ${isEdit ? "new " : ""}repo(s) [${allRepos.map(r => `${r.host}:${r.path}`).join(", ")}], restricted link: ${linkDays !== undefined}, flair: "${post.flair?.text ?? ""}".`);
 
-    if (isWednesdayOnlyFlair || appStoreLink) {
-        // A link added by an edit is fine if the post itself was created on a Wednesday
-        if (!isWednesdayContentAllowed(post.createdAt, new Date())) {
-            const reason = isWednesdayOnlyFlair ? `Wednesday-only flair ("${post.flair?.text ?? ""}")` : "app store link";
-            await removeForRule(ctx, post, {
-                reasonId: reasons.reasonWednesday,
-                modNote: `Not Wednesday anywhere, ${reason}${isEdit ? " (added in edit)" : ""}`,
-                message: isWednesdayOnlyFlair ? texts.wednesdayExceptionMsg : texts.appStoreLinkMsg,
-                log: `${reason} posted outside Wednesday${isEdit ? " (added in edit)" : ""}.`,
-            });
-            return true;
-        }
-        console.log(`[WEDNESDAY CHECK] Passed. The post was created on a Wednesday, or it is Wednesday somewhere right now.`);
+    const brokenFlairRule = flairRules.find(rule => !isAllowed(rule.days));
+    if (brokenFlairRule) {
+        const { days, reason, message } = brokenFlairRule;
+        const what = `${days.label}-only flair ("${flair?.text ?? ""}")`;
+        await removeForRule(ctx, post, {
+            reason,
+            modNote: `${notAllowedNow(days, config.timeZone)}, ${what}`,
+            message: fillIn(message, { flair: plainFlair(flair?.text ?? ""), days: days.label }),
+            log: `${what} posted on another day.`,
+        });
+        return true;
+    }
+    if (linkDays && !isAllowed(linkDays)) {
+        await removeForRule(ctx, post, {
+            reason: config.reasonLink,
+            modNote: `${notAllowedNow(linkDays, config.timeZone)}, ${describeLinks(config)}${isEdit ? " (added in edit)" : ""}`,
+            message: fillIn(texts.appStoreLinkMsg, { days: linkDays.label }),
+            log: `${describeLinks(config)} posted outside ${linkDays.label}${isEdit ? " (added in edit)" : ""}.`,
+        });
+        return true;
+    }
+    if (flairRules.length > 0 || linkDays) {
+        console.log(`[DAY CHECK] Passed. The post was created on an allowed day, or today is one.`);
     }
 
     // --- 2. LOW EFFORT CHECK: AI-formatted text with unrendered markdown (literal **bold** / ## headings) ---
     const markdown = detectUnrenderedMarkdown(body, bodyHtml);
-    const wasAlreadyBroken = isEdit && isUnrenderedMarkdown(detectUnrenderedMarkdown(previousBody, undefined));
-    if (enabled.enableFormattingCheck && isUnrenderedMarkdown(markdown) && !wasAlreadyBroken) {
+    const wasAlreadyBroken = isEdit && isUnrenderedMarkdown(detectUnrenderedMarkdown(previousBody, undefined), config.formattingMinMarks);
+    if (enabled.enableFormattingCheck && isUnrenderedMarkdown(markdown, config.formattingMinMarks) && !wasAlreadyBroken) {
         await removeForRule(ctx, post, {
-            reasonId: reasons.reasonLowEffort,
+            reason: reasons.reasonLowEffort,
             modNote: `Unrendered markdown (${markdown.bold}x **, ${markdown.headings}x #)${isEdit ? " after edit" : ""}`,
             message: texts.lowEffortFormattingMsg,
             log: `low effort, unrendered markdown (bold: ${markdown.bold}, headings: ${markdown.headings})${isEdit ? " after edit" : ""}.`,
@@ -335,7 +363,8 @@ async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previous
     }
 
     // --- 3. REPO AGE CHECK (GitHub / GitLab / Codeberg) ---
-    if (!enabled.enableRepoAgeCheck) return false;
+    if (!enabled.enableRepoAgeCheck || hasFlair(flair, config.projectSkipFlairs)) return false;
+    if (config.projectDays && isAllowed(config.projectDays)) return false;
     if (allRepos.length > 0) {
         console.log(`[REPO CHECK] Found ${allRepos.length} unique ${isEdit ? "new " : ""}repo links to check.`);
     }
@@ -349,9 +378,9 @@ async function runRuleChecks(ctx: Ctx, config: AppSettings, post: Post, previous
         }
         if (tooNew) {
             await removeForRule(ctx, post, {
-                reasonId: reasons.reasonRepoTooNew,
+                reason: reasons.reasonRepoTooNew,
                 modNote: `${repo.host} project too new (< ${config.minRepoAgeMonths} months)${isEdit ? ", added in edit" : ""}`,
-                message: texts.projectTooNewMsg,
+                message: fillIn(texts.projectTooNewMsg, { repo: repo.path, days: config.projectDays?.label ?? "never" }),
                 log: `${repo.host} project ${repo.path} too new${isEdit ? " (added in edit)" : ""}.`,
             });
             return true;
@@ -382,6 +411,7 @@ Devvit.addSchedulerJob({
             // Posts by apps never get here (see PostSubmit). The flair has to be checked now, on the freshly loaded post:
             // Asimov's Awards sets it right after posting.
             const config = await getSettings(context);
+            if (!config.active) return;
             const exempt = getExemption(post, config);
             if (exempt) {
                 console.log(`[SKIPPED] Post ${post.id} is exempt: ${exempt}.`);
@@ -409,27 +439,37 @@ Devvit.addSchedulerJob({
                 return;
             }
 
+            if ((config.aiOnlyFlairs.length > 0 && !hasFlair(post.flair, config.aiOnlyFlairs)) || hasFlair(post.flair, config.aiSkipFlairs)) {
+                console.log(`[AI QUESTION SKIPPED] Post ${post.id} isn't asked because of its flair ("${post.flair?.text ?? ""}").`);
+                return;
+            }
+
             // --- AI QUESTION CHECK (Runs only if the rule checks pass) ---
             // Ask first, remove second, so a failed call can't leave the post removed without an explanation
             const hours = config.aiAnswerTimeoutHours;
             const comment = await submitCommentOnce(context, post.id, config.texts.aiQuestionAsk);
-            await trackAiQuestion(context, post.id, comment.id);
+            const staysUp = config.aiMode !== "remove";
+            await trackAiQuestion(context, post.id, comment.id, staysUp);
 
             // Remove the post for good if OP doesn't answer in time
-            try {
-                await context.scheduler.runJob({
-                    name: 'ai_answer_timeout',
-                    data: { postId: post.id, commentId: comment.id, hours },
-                    runAt: new Date(Date.now() + hours * 60 * 60 * 1000),
-                });
-                console.log(`[TIMEOUT SCHEDULED] Post ${post.id} will be removed in ${hours}h if OP doesn't answer.`);
-            } catch (e) {
-                console.error(`[ERROR] Failed to schedule ai_answer_timeout for ${post.id}:`, e);
+            if (config.aiMode !== "ask") {
+                try {
+                    await context.scheduler.runJob({
+                        name: 'ai_answer_timeout',
+                        data: { postId: post.id, commentId: comment.id, hours, staysUp },
+                        runAt: new Date(Date.now() + hours * 60 * 60 * 1000),
+                    });
+                    console.log(`[TIMEOUT SCHEDULED] Post ${post.id} will be removed in ${hours}h if OP doesn't answer.`);
+                } catch (e) {
+                    console.error(`[ERROR] Failed to schedule ai_answer_timeout for ${post.id}:`, e);
+                }
             }
 
             if (isFiltered) {
                 // Already removed by the filter. Don't remove it again, or it would leave the mod queue.
                 console.log(`[POST KEPT IN QUEUE] Post ${post.id} is filtered (Category: ${post.removedByCategory}); not removing, only asking the AI question.`);
+            } else if (staysUp) {
+                console.log(`[POST KEPT UP] Post ${post.id} stays up while OP is asked (mode: ${config.aiMode}).`);
             } else {
                 await withRetry("post.remove", () => post.remove());
                 console.log(`[POST REMOVED] Post ${post.id} removed pending AI explanation.`);
@@ -460,10 +500,10 @@ async function findBotComments(
 }
 
 // Remember the bot's AI question comment, so it's recognized whatever its text is
-async function trackAiQuestion(ctx: Ctx, postId: string, commentId: string): Promise<void> {
+async function trackAiQuestion(ctx: Ctx, postId: string, commentId: string, staysUp: boolean): Promise<void> {
     const expiration = new Date(Date.now() + TRACKING_TTL_MS);
     try {
-        await ctx.redis.set(aiQuestionKey(commentId), "pending", { expiration });
+        await ctx.redis.set(aiQuestionKey(commentId), staysUp ? "pending:up" : "pending", { expiration });
         await ctx.redis.set(postQuestionKey(postId), commentId, { expiration });
     } catch (e) {
         console.error(`[REDIS ERROR] Failed to track AI question ${commentId} on ${postId}:`, e);
@@ -482,7 +522,7 @@ async function closeAiQuestion(ctx: Ctx, commentId: string): Promise<void> {
 // Is this the bot's AI question, still waiting for OP's answer? (The caller checks that the bot wrote it.)
 async function isPendingAiQuestion(ctx: Ctx, comment: Comment): Promise<boolean> {
     const state = await ctx.redis.get(aiQuestionKey(comment.id));
-    if (state) return state === "pending";
+    if (state) return state.startsWith("pending");
     // Not tracked (posted before 0.0.48, or Redis failed): recognized by its (unedited) text
     if (LEGACY_AI_QUESTION_MARKERS.some(marker => comment.body.includes(marker))) return true;
     return isSameText(comment.body, (await getSettings(ctx)).texts.aiQuestionAsk);
@@ -569,6 +609,8 @@ async function handleOpAnswer(
         await postReviewPendingNotice(ctx, post, appUsername);
     } else if (removedByOtherMod) {
         console.log(`[NOT APPROVED] Post ${post.id} was removed by u/${post.removedBy}, not the bot. Leaving it for manual review.`);
+    } else if (!post.isRemoved() && await ctx.redis.get(aiQuestionKey(botComment.id)) === "pending:up") {
+        console.log(`[NOT APPROVED] Post ${post.id} was never removed for the question, so there is nothing to approve.`);
     } else {
         // Safe to approve
         await withRetry("post.approve", () => post.approve());
@@ -578,8 +620,8 @@ async function handleOpAnswer(
 
     // Update and lock the bot's comment. A plain "No AI" answer is summarized in the bot's comment and the reply
     // itself is hidden (removed), so readers don't have to expand the replies to find out that no AI was used.
-    const noAi = isNoAiAnswer(opReply.body);
-    const { texts } = await getSettings(ctx);
+    const { texts, noAiAnswers, enabled } = await getSettings(ctx);
+    const noAi = isNoAiAnswer(opReply.body, noAiAnswers);
     await withRetry("botComment.edit", () => botComment.edit({ text: noAi ? texts.aiQuestionNoAi : texts.aiQuestionAnswered }));
     await closeAiQuestion(ctx, botComment.id);
     await bestEffort("botComment.lock", () => botComment.lock());
@@ -587,7 +629,7 @@ async function handleOpAnswer(
     console.log(`[COMMENT LOCKED] Bot comment updated (${noAi ? "no AI" : "AI explanation"}) and locked.`);
 
     await bestEffort("opReply.lock", () => opReply.lock());
-    if (noAi) {
+    if (noAi && enabled.hideNoAiReply) {
         await bestEffort("opReply.remove", () => opReply.remove());
         console.log(`[OP REPLY HIDDEN] OP's "No AI" reply was locked and removed.`);
     } else {
@@ -675,7 +717,8 @@ Devvit.addSchedulerJob({
             // Leave the post alone if someone else already dealt with it
             const isFiltered = FILTER_REMOVAL_CATEGORIES.includes(post.removedByCategory ?? "");
             const removedByOtherMod = post.isRemoved() && !isFiltered && typeof post.removedBy === "string" && post.removedBy !== "" && post.removedBy.toLowerCase() !== appUsername;
-            if (!post.isRemoved() && !post.removedByCategory) {
+            const isUp = !post.isRemoved() && !post.removedByCategory;
+            if (isUp && !(event.data?.staysUp === true && !post.isApproved())) {
                 console.log(`[TIMEOUT] Post ${post.id} is no longer removed (approved by a moderator?). Not removing.`);
                 return;
             }
@@ -684,8 +727,9 @@ Devvit.addSchedulerJob({
                 return;
             }
 
-            // Filtered posts were never removed by the bot. Remove them now (this also takes them out of the mod queue).
-            if (isFiltered) {
+            // Filtered posts and posts that stayed up were never removed by the bot. Remove them now (this also takes
+            // them out of the mod queue).
+            if (isFiltered || isUp) {
                 await withRetry("post.remove", () => post.remove());
             }
 
@@ -726,7 +770,8 @@ Devvit.addSchedulerJob({
     name: 'queue_cleanup',
     onRun: async (_event, context) => {
         try {
-            if (!(await getSettings(context)).enabled.enableQueueCleanup) return;
+            const { active, enabled } = await getSettings(context);
+            if (!active || !enabled.enableQueueCleanup) return;
             const subreddit = await withRetry("getCurrentSubreddit", () => context.reddit.getCurrentSubreddit());
             const queue = await withRetry("getModQueue", () => subreddit.getModQueue({ type: "all", limit: 100 }).all());
             for (const item of queue.filter(isRemovedByReddit)) {
@@ -771,7 +816,12 @@ Devvit.addTrigger({
             // whether Reddit really fills it in; if it doesn't, the exempt accounts in the settings still work.
             const { name: authorName, accountType } = event.author ?? {};
             console.log(`[NEW POST] ${postV2.id} by u/${authorName ?? "unknown"}, account type: ${JSON.stringify(accountType)}.`);
-            const exempt = exemptionReason({ authorName, accountType }, await getSettings(context));
+            const config = await getSettings(context);
+            if (!config.active) {
+                console.log(`[INACTIVE] Not checking ${postV2.id}. Turn the bot on in its settings.`);
+                return;
+            }
+            const exempt = exemptionReason({ authorName, accountType }, config);
             if (exempt) {
                 console.log(`[SKIPPED] Post ${postV2.id} is exempt: ${exempt}.`);
                 return;
@@ -894,7 +944,7 @@ Devvit.addSchedulerJob({
             const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
             if ((post.body ?? "") === previousBody) return;
             const config = await getSettings(context);
-            if (!config.enabled.enableEditRechecks) return;
+            if (!config.active || !config.enabled.enableEditRechecks) return;
             // Posts by apps never get here (see PostUpdate), but the flair may be new
             const exempt = getExemption(post, config);
             if (exempt) {
@@ -921,7 +971,7 @@ Devvit.addTrigger({
             // Only body edits matter (title and links can't be edited)
             if ((post.body ?? "") === (event.previousBody ?? "")) return;
             const config = await getSettings(context);
-            if (!config.enabled.enableEditRechecks) return;
+            if (!config.active || !config.enabled.enableEditRechecks) return;
             const accountType = event.author?.accountType;
             const exempt = getExemption(post, config, accountType);
             if (exempt) {

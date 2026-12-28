@@ -66,6 +66,6 @@ export function detectUnrenderedMarkdown(body: string | undefined, bodyHtml: str
     };
 }
 
-export function isUnrenderedMarkdown(result: UnrenderedMarkdown): boolean {
-    return result.bold + result.headings >= UNRENDERED_MARKDOWN_THRESHOLD;
+export function isUnrenderedMarkdown(result: UnrenderedMarkdown, threshold = UNRENDERED_MARKDOWN_THRESHOLD): boolean {
+    return result.bold + result.headings >= threshold;
 }

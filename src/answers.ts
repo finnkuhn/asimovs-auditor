@@ -23,7 +23,15 @@ export function normalizeAnswer(text: string): string {
         .replace(/\s+/g, " ");
 }
 
-export function isNoAiAnswer(text: string): boolean {
+// For the subreddit's own answers, which may be in any language: ignores case, punctuation and formatting
+function plainText(text: string): string {
+    return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+// `moreAnswers`: whole answers from the settings that also mean "No AI"
+export function isNoAiAnswer(text: string, moreAnswers: string[] = []): boolean {
+    const plain = plainText(text ?? "");
+    if (plain !== "" && moreAnswers.some(answer => plainText(answer) === plain)) return true;
     const answer = normalizeAnswer(text);
     if (!answer || answer.length > 60) return false;
     return NO_AI_PATTERNS.some(pattern => pattern.test(answer));
