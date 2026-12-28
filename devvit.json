@@ -41,5 +41,8 @@
       ]
     },
     "redis": true
+  },
+  "marketingAssets": {
+    "icon": "docs/catalog/icon.png"
   }
 }

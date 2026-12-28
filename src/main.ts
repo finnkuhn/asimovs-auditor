@@ -1,7 +1,6 @@
 // Asimov's Auditor: moderation bot, made for r/selfhosted and set up for other subreddits in its settings. Every push to main that touches the app is published
 // to Devvit automatically by .github/workflows/publish.yml.
 import { Devvit, type Comment, type Post, type RedditAPIClient, type TriggerContext } from "@devvit/public-api";
-import { Scope } from "@devvit/protos";
 import { detectUnrenderedMarkdown, isUnrenderedMarkdown } from "./lowEffort";
 import { isNoAiAnswer } from "./answers";
 import { exemptionReason } from "./exempt";
@@ -11,7 +10,6 @@ import { LINK_DEFAULTS, SETTINGS, loadSettings, type AppSettings, type RepoHost 
 
 Devvit.configure({
     redditAPI: true,
-    userActions: { scopes: [Scope.SUBMIT_COMMENT] },
     http: true,
     redis: true,
 });

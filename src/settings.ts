@@ -268,11 +268,12 @@ export const SETTINGS: SettingsFormField[] = [
         label: "New projects",
         helpText: "Removes posts that link to a code repository younger than the minimum age.",
         fields: [
-            switchField("enableRepoAgeCheck", "Check the age of linked repositories", "Works with public repositories."),
+            switchField("enableRepoAgeCheck", "Check the age of linked repositories", "Works with public repositories on GitHub. GitLab and Codeberg don't work yet, because Reddit hasn't approved these two sites."),
             {
                 type: "select",
                 name: "projectHosts",
                 label: "Sites to check",
+                helpText: "GitLab and Codeberg start working once Reddit approves them.",
                 options: REPO_HOSTS.map(host => ({ label: host, value: host })),
                 multiSelect: true,
                 defaultValue: [...REPO_HOSTS],

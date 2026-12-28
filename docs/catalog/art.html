@@ -1,0 +1,150 @@
+<!doctype html>
+<!-- Source of the pictures and the video for the app's catalog entry. See DEVELOPMENT.md for how to render them. -->
+<meta charset="utf-8" />
+<style>body { margin: 0; background: #222; } canvas { display: block; max-width: 100vw; }</style>
+<canvas id="c"></canvas>
+<script>
+const C = { bg: '#1d3f8f', bgLight: '#274da6', ring: '#ff9d5c', ringDark: '#e2703a', face: '#12263a', eye: '#8dffcf', cream: '#fff6df', ink: '#12263a', good: '#1f9d6b', bad: '#d8433b', line: '#dccfae' };
+const canvas = document.getElementById('c');
+const g = canvas.getContext('2d');
+const clamp = (x) => Math.max(0, Math.min(1, x));
+const at = (t, from, to) => clamp((t - from) / (to - from));
+const ease = (x) => 1 - (1 - x) ** 3;
+const inOut = (x) => (x < 0.5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2);
+const back = (x) => (x === 0 ? 0 : 1 + 2.7 * (x - 1) ** 3 + 1.7 * (x - 1) ** 2);
+const mix = (a, b, x) => a + (b - a) * x;
+const box = (x, y, w, h, r, color) => { g.fillStyle = color; g.beginPath(); g.roundRect(x, y, w, h, r); g.fill(); };
+const dot = (x, y, r, color) => { g.fillStyle = color; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); };
+const at2 = (x, y, s, turn, draw) => { g.save(); g.translate(x, y); g.rotate(turn); g.scale(s, s); draw(); g.restore(); };
+
+function background(w, h) {
+  g.fillStyle = C.bg; g.fillRect(0, 0, w, h);
+  g.fillStyle = C.bgLight;
+  const step = h / 5;
+  for (let i = -1; i < w / step + 1; i++) for (let j = 0; j < 5; j++) if ((i + j) % 2 === 0) g.fillRect((w % step) / 2 + i * step, j * step, step, step);
+}
+
+/** The mascot: a magnifying glass. The end of its handle is at 0,0 and it's about 310 high. */
+function robot({ blink = 0, look = 0, down = 0, happy = 0, handle = 0 } = {}) {
+  box(-23, -108, 46, 108 + handle, 23, C.ringDark); // handle: how much longer it is, to reach behind the belt
+  box(-15, -128, 30, 40, 4, C.ring);
+  g.fillStyle = C.ringDark; g.fillRect(-5, -306, 10, 40); dot(0, -310, 15, C.eye);
+  dot(0, -196, 88, C.ring);
+  dot(0, -196, 66, C.face);
+  g.save(); g.beginPath(); g.arc(0, -196, 66, 0, 7); g.clip(); // the shine of the glass
+  g.fillStyle = '#ffffff14'; g.beginPath(); g.moveTo(-70, -190); g.lineTo(10, -270); g.lineTo(44, -270); g.lineTo(-70, -156); g.fill(); g.restore();
+  for (const x of [-25, 25]) {
+    g.fillStyle = C.eye; g.strokeStyle = C.eye; g.lineCap = 'round';
+    if (happy > 0.5) { g.lineWidth = 8; g.beginPath(); g.arc(x, -188, 13, Math.PI * 1.1, Math.PI * 1.9); g.stroke(); }
+    else { g.beginPath(); g.ellipse(x + look * 9, -198 + down * 13, 11.5, Math.max(2.5, 16 * (1 - blink)), 0, 0, 7); g.fill(); }
+  }
+}
+
+const ICONS = {
+  photo: () => { g.beginPath(); g.roundRect(-48, -30, 96, 66, 12); g.fill(); g.fillRect(-18, -42, 36, 16); const f = g.fillStyle; dot(0, 3, 21, C.cream); dot(0, 3, 12, f); },
+  cloud: () => { dot(-24, 8, 26, g.fillStyle); dot(8, -10, 34, g.fillStyle); dot(34, 12, 22, g.fillStyle); g.fillRect(-26, 8, 60, 26); },
+  chart: () => { g.fillRect(-42, 4, 22, 36); g.fillRect(-11, -20, 22, 60); g.fillRect(20, -42, 22, 82); },
+  sprout: () => { // a brand-new project
+    g.fillRect(-5, -8, 10, 50);
+    g.beginPath(); g.moveTo(0, 4); g.bezierCurveTo(-4, -30, -30, -38, -50, -34); g.bezierCurveTo(-48, -6, -28, 10, 0, 4); g.fill();
+    g.beginPath(); g.moveTo(0, -6); g.bezierCurveTo(2, -40, 28, -50, 50, -46); g.bezierCurveTo(50, -16, 28, 2, 0, -6); g.fill();
+  },
+};
+/** A post: a picture and a few lines of text. Its center is at 0,0 and it's 230 x 290. */
+function post(color, icon) {
+  box(-115, -137, 230, 290, 34, '#0000002e');
+  box(-115, -145, 230, 290, 34, C.cream);
+  g.fillStyle = color; g.save(); g.translate(0, -58); g.scale(1.2, 1.2); ICONS[icon](); g.restore();
+  box(-78, 28, 156, 17, 8.5, C.line); box(-78, 61, 156, 17, 8.5, C.line); box(-78, 94, 92, 17, 8.5, C.line);
+}
+/** The verdict, stamped on a corner of the post */
+function badge(kind) {
+  dot(0, 5, 50, '#0000002e'); dot(0, 0, 50, C[kind]);
+  g.strokeStyle = '#fff'; g.lineWidth = 14; g.lineCap = g.lineJoin = 'round'; g.beginPath();
+  if (kind === 'good') { g.moveTo(-21, 2); g.lineTo(-6, 18); g.lineTo(22, -16); } else { g.moveTo(-17, -17); g.lineTo(17, 17); g.moveTo(17, -17); g.lineTo(-17, 17); }
+  g.stroke();
+}
+/** A speech bubble with its tip at 0,0. side: where the tip is */
+function bubble(side, color, content) {
+  g.fillStyle = color; g.beginPath(); g.moveTo(0, 0); g.lineTo(side * -58, -52); g.lineTo(side * -14, -66); g.fill();
+  box(side > 0 ? -190 : 0, -168, 190, 118, 40, color);
+  g.save(); g.translate(side * -95, -109); content(); g.restore();
+}
+const question = () => { g.fillStyle = C.ink; g.font = '800 92px -apple-system, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('?', 0, 5); };
+const answer = () => { for (const [y, w] of [[-20, 112], [12, 74]]) box(-56, y - 8, w, 17, 8.5, '#ffffffd9'); };
+
+const POSTS = [ // color, icon, verdict, asks a question first
+  ['#2f6fde', 'cloud', 'good', false], ['#7a4fd0', 'photo', 'good', true], ['#1f9d8b', 'sprout', 'bad', false], ['#d14b8f', 'chart', 'good', true],
+];
+const STEP = 2, GAP = 470, BELT = 850;
+
+/** The video: posts pass by on a belt and get checked, some are asked a question, and one that's too new drops out. Loops. */
+function scene(t) {
+  const W = 1920, H = 1080;
+  background(W, H);
+  const n = Math.floor(t / STEP), u = t - n * STEP;
+  const [, , verdict, asks] = POSTS[n % 4];
+  const moving = inOut(at(u, 1.35, 2)), shift = n + moving; // post number `shift` is in the middle
+  const lean = at(u, 0.05, 0.3) * (1 - at(u, 1.3, 1.5));
+
+  // The mascot stands behind the belt and looks down at the post
+  const good = verdict === 'good' && u > 1.0 && u < 1.6;
+  const hop = good ? Math.sin(at(u, 1.0, 1.35) * Math.PI) * 26 : 0;
+  const shake = verdict === 'bad' && u > 0.95 && u < 1.4 ? Math.sin((u - 0.95) * 32) * 12 * (1 - at(u, 0.95, 1.4)) : 0;
+  at2(960 + shake, 632 - hop, 1.75, 0, () => robot({ down: lean, blink: Math.abs(u - 1.72) < 0.07 ? 1 : 0, look: moving > 0.05 && moving < 0.95 ? -0.7 : 0, happy: good ? 1 : 0, handle: 150 }));
+
+  // The belt
+  box(-40, BELT + 4, W + 80, 74, 0, C.ink);
+  const dash = (GAP * 4) / 12; // so the pattern is the same again after all four posts
+  for (let i = 0; i < 14; i++) box((i * dash + shift * GAP) % (dash * 14) - dash, BELT + 34, 70, 14, 7, '#ffffff24');
+  box(-40, BELT - 6, W + 80, 20, 0, '#33557f');
+
+  for (let i = Math.floor(shift) - 3; i <= shift + 3; i++) {
+    const [color, icon, kind] = POSTS[((i % 4) + 4) % 4];
+    let x = 960 - (i - shift) * GAP, y = BELT - 151, turn = 0;
+    const checked = i < n || (i === n && u > 0.95);
+    if (kind === 'bad' && i <= n) { // falls off the front of the belt
+      const k = i < n ? 1 : at(u, 1.2, 1.85);
+      if (k >= 1) continue;
+      x = 960 - 30 * k; y += 620 * k * k - Math.sin(k * Math.PI) * 60; turn = -0.9 * k * k;
+    }
+    at2(x, y, 1, turn, () => {
+      post(color, icon);
+      if (checked) { const k = i === n ? back(at(u, 0.95, 1.2)) : 1; at2(96, -124, Math.max(0.01, k), 0, () => badge(kind)); }
+    });
+  }
+  if (asks && u < 1.35) {
+    const out = 1 - at(u, 1.2, 1.34);
+    const q = back(at(u, 0.12, 0.36)) * out, a = back(at(u, 0.5, 0.74)) * out;
+    if (q > 0) at2(1130, 330, 1.12 * q, 0, () => bubble(-1, '#fff', question));
+    if (a > 0) at2(822, 700, 1.12 * a, 0, () => bubble(1, color(n), answer));
+  }
+}
+const color = (n) => POSTS[n % 4][0];
+/** Reddit wants 3:2, 1000 to 1500 pixels wide. The scene is drawn larger, with nothing important at the sides. */
+function cropped(t) { g.scale(960 / 1080, 960 / 1080); g.translate(-150, 0); scene(t); }
+
+const PICTURES = {
+  icon: [1024, 1024, () => { background(1024, 1024); at2(512, 948, 2.75, 0, () => robot()); }],
+  tile: [1760, 800, () => {
+    background(1760, 800);
+    [[220, 290, 0, -0.1, 'good'], [490, 540, 1, 0.07, 'good'], [1530, 290, 2, 0.1, 'bad'], [1250, 540, 3, -0.07, 'good']]
+      .forEach(([x, y, i, turn, kind]) => at2(x, y, 1.12, turn, () => { post(POSTS[i][0], POSTS[i][1]); at2(96, -124, 1, -turn, () => badge(kind)); }));
+    at2(880, 760, 2.25, 0, () => robot({ happy: 1 }));
+  }],
+  fallback: [1440, 960, () => cropped(3.12)],
+};
+window.DURATION = 8; window.FPS = 30;
+window.draw = (name, t) => {
+  const [w, h, paint] = name === 'video' ? [1440, 960, () => cropped(t)] : PICTURES[name];
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  g.setTransform(1, 0, 0, 1, 0, 0); paint();
+};
+const query = new URLSearchParams(location.search);
+if (query.has('render')) (async () => {
+  const send = async (name, type) => fetch(`/${name}`, { method: 'POST', body: await new Promise((r) => canvas.toBlob(r, type, 0.95)) });
+  for (const name of Object.keys(PICTURES)) { draw(name); await send(`${name}.png`, 'image/png'); }
+  for (let i = 0; i < DURATION * FPS; i++) { draw('video', i / FPS); await send(`frames/${String(i).padStart(4, '0')}.jpg`, 'image/jpeg'); }
+  await fetch('/done', { method: 'POST' });
+})(); else (function play(ms) { draw('video', (ms / 1000) % DURATION); requestAnimationFrame(play); })(0);
+</script>

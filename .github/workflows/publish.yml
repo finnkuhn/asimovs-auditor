@@ -1,6 +1,7 @@
 # Publishes a new (unlisted) Devvit version whenever app code lands on main: a direct push or a merged
 # pull request. The version is the latest published one, bumped by a patch (0.0.46 -> 0.0.47), and a
 # GitHub Release "v0.0.47" is created for the commit afterwards.
+# "Run workflow" can publish a certain version instead, and list the app publicly.
 # It only publishes. Installing the new version on r/selfhosted stays manual:
 #   npx devvit install selfhosted asimovs-auditor@<version>
 #
@@ -18,7 +19,15 @@ on:
       - "package-lock.json"
       - "tsconfig.json"
       - ".github/workflows/publish.yml"
-  workflow_dispatch: # "Run workflow" button, e.g. to retry a failed publish
+  workflow_dispatch: # "Run workflow" button, to release a certain version or to retry a failed publish
+    inputs:
+      version:
+        description: "Version, for example 1.0.0 (empty: the next patch version)"
+        type: string
+      public:
+        description: "Ask Reddit to list it in the App Directory, so any moderator can install it"
+        type: boolean
+        default: false
 
 permissions:
   contents: write # to create the GitHub Release
@@ -62,15 +71,20 @@ jobs:
           # Skips the interactive "upload a source code zip" question (the zip is still uploaded for review)
           DEVVIT_ALLOW_SOURCE_UPLOAD: "1"
           DEVVIT_DISABLE_METRICS: "1"
+          WANTED_VERSION: ${{ inputs.version }}
+          PUBLIC: ${{ inputs.public }}
         run: |
-          npx devvit publish --bump patch < /dev/null 2>&1 | tee publish.log
+          ARGS=(--bump patch)
+          if [ -n "$WANTED_VERSION" ]; then ARGS=(--version "$WANTED_VERSION"); fi
+          if [ "$PUBLIC" = "true" ]; then ARGS+=(--public); fi
+          npx devvit publish "${ARGS[@]}" < /dev/null 2>&1 | tee publish.log
           VERSION=$(grep -oE 'Publishing version "[0-9]+\.[0-9]+\.[0-9]+"' publish.log | tail -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)
           if [ -z "$VERSION" ]; then
             echo "::error::Couldn't find the published version in the devvit output"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "### Published asimovs-auditor@$VERSION (unlisted)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Published asimovs-auditor@$VERSION" >> "$GITHUB_STEP_SUMMARY"
           echo "Install it with: \`npx devvit install selfhosted asimovs-auditor@$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create GitHub Release
@@ -79,4 +93,4 @@ jobs:
           VERSION: ${{ steps.publish.outputs.version }}
         run: |
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes \
-            --notes "Published to Devvit as asimovs-auditor@$VERSION (unlisted). Install with: npx devvit install selfhosted asimovs-auditor@$VERSION"
+            --notes "Published to Devvit as asimovs-auditor@$VERSION. Install with: npx devvit install selfhosted asimovs-auditor@$VERSION"
