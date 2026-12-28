@@ -103,3 +103,38 @@ test("AI question only for some flairs, with own answers and visible replies", a
     await w.answer("Ohne KI.");
     assert.ok(w.log.some(line => line.includes("no AI was used")) && did(w, "post.approve") && did(w, "t1_2.approve") && !did(w, "t1_2.remove"));
 });
+
+const DENIED = "7 PERMISSION_DENIED: cannot remove content protected by an admin takedown";
+
+test("queue: ignores the reports of a takedown that can't be removed, and only tries once", async () => {
+    const w = world({}, { category: "content_takedown", failures: { remove: [DENIED, DENIED] } });
+    await w.cleanQueue();
+    await w.cleanQueue();
+    assert.deepEqual(w.log, ["post.remove failed", "post.ignoreReports"]);
+});
+
+test("queue: other errors are tried again next time, and normal posts stay", async () => {
+    const failing = world({}, { category: "content_takedown", failures: { remove: ["5 NOT_FOUND"] } });
+    await failing.cleanQueue();
+    await failing.cleanQueue();
+    assert.deepEqual(failing.log, ["post.remove failed", "post.remove"]);
+
+    const filtered = world({}, { category: "reddit" });
+    await filtered.cleanQueue();
+    assert.deepEqual(filtered.log, []);
+});
+
+test("no answer in time: leaves a post alone that Reddit took down", async () => {
+    const w = world({}, { category: "reddit" });
+    await w.submit();
+    w.post.removedByCategory = "content_takedown";
+    const before = w.log.length;
+    await w.run("ai_answer_timeout");
+    assert.deepEqual(w.log.slice(before), ["run ai_answer_timeout"]);
+});
+
+test("a dropped connection is tried again", async () => {
+    const w = world({}, { failures: { remove: ["2 UNKNOWN: read: connection reset by peer"] } });
+    await w.submit();
+    assert.deepEqual(w.log.filter(line => line.startsWith("post.remove")), ["post.remove failed", "post.remove"]);
+});

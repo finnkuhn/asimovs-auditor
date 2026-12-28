@@ -36,6 +36,7 @@ const aiQuestionKey = (commentId: string) => `aiq:${commentId}`;  // "pending" |
 const postQuestionKey = (postId: string) => `aiq_post:${postId}`; // ID of the post's AI question comment
 const reviewNoticeKey = (postId: string) => `notice:${postId}`;   // ID of the post's review notice comment
 const reapproveKey = (postId: string) => `reapprove:${postId}`;   // set while the bot's approval may still need a recheck
+const takedownKey = (id: string) => `takedown:${id}`;             // set once the bot tried to clear it from the mod queue
 const earlyEditKey = (postId: string) => `early_edit:${postId}`;  // the original body (JSON) while early_edit_check is scheduled
 
 // Edits in a post's first minute are checked together once that minute is over, so the check can't collide with
@@ -118,7 +119,8 @@ function dedupeRepos(repos: RepoRef[]): RepoRef[] {
 
 const isRateLimitError = (message: string) => message.includes("RESOURCE_EXHAUSTED");
 const isTransientError = (message: string) =>
-    isRateLimitError(message) || message.includes("13 INTERNAL") || message.includes("500 Internal Server Error");
+    isRateLimitError(message) || message.includes("13 INTERNAL") || message.includes("500 Internal Server Error") ||
+    message.includes("14 UNAVAILABLE") || message.includes("connection reset by peer");
 const retryDelayMs = (message: string, attempt: number) => isRateLimitError(message) ? 6000 : 1000 * attempt;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -263,6 +265,10 @@ async function leaveRemovalNote(ctx: Ctx, post: Post, reason: string, note: stri
         });
         console.log(`[MOD NOTE ADDED] for post ${post.id} (without a removal reason)`);
     } catch (e) {
+        if (String(e).includes("user doesn't exist")) {
+            console.log(`[MOD NOTE SKIPPED] u/${post.authorName} (post ${post.id}) was deleted, suspended or shadowbanned.`);
+            return;
+        }
         console.error(`[MOD NOTE ERROR] Failed to add a mod note for ${post.id}:`, e);
     }
 }
@@ -714,6 +720,13 @@ Devvit.addSchedulerJob({
                 return;
             }
 
+            // Reddit took the post down in the meantime. Nobody can approve it anymore, and OP can't fix it either.
+            if (isRemovedByReddit(post)) {
+                await closeAiQuestion(context, botComment.id);
+                console.log(`[TIMEOUT] Post ${post.id} was taken down by Reddit (Category: ${post.removedByCategory}). Not interacting.`);
+                return;
+            }
+
             // Leave the post alone if someone else already dealt with it
             const isFiltered = FILTER_REMOVAL_CATEGORIES.includes(post.removedByCategory ?? "");
             const removedByOtherMod = post.isRemoved() && !isFiltered && typeof post.removedBy === "string" && post.removedBy !== "" && post.removedBy.toLowerCase() !== appUsername;
@@ -764,6 +777,30 @@ function isRemovedByReddit(item: Post | Comment): boolean {
     return /^\[\s*removed by reddit\s*\]$/i.test((item.body ?? "").trim());
 }
 
+// Take something that Reddit took down out of the mod queue. Reddit usually doesn't let mods remove it ("protected by an
+// admin takedown"). Then its reports are ignored instead, which is the only other thing that can take it out of the queue
+// without approving it. Each item is only tried once, so one that Reddit keeps there doesn't cause errors forever.
+async function clearFromQueue(ctx: Ctx, item: Post | Comment): Promise<void> {
+    const tried = await ctx.redis.get(takedownKey(item.id)); // "1" | "stuck"
+    if (tried) {
+        if (tried === "stuck") return;
+        await ctx.redis.set(takedownKey(item.id), "stuck", { expiration: new Date(Date.now() + TRACKING_TTL_MS) });
+        console.warn(`[QUEUE CLEANUP] ${item.id} is still in the mod queue. Reddit keeps it there, so it won't be tried again.`);
+        return;
+    }
+    const category = "removedByCategory" in item ? item.removedByCategory : undefined;
+    let how = "removed it";
+    try {
+        await withRetry("queueItem.remove", () => item.remove());
+    } catch (e) {
+        if (!String(e).includes("admin takedown")) throw e;
+        await withRetry("queueItem.ignoreReports", () => item.ignoreReports());
+        how = "Reddit doesn't allow removing it, so ignored its reports";
+    }
+    await ctx.redis.set(takedownKey(item.id), "1", { expiration: new Date(Date.now() + TRACKING_TTL_MS) });
+    console.log(`[QUEUE CLEANUP] ${item.id} was taken down by Reddit (Category: ${category ?? "none"}): ${how}.`);
+}
+
 // Runs every 15 minutes: re-reads the mod queue and removes everything Reddit already took down,
 // so "[ Removed by Reddit ]" items don't sit in the queue
 Devvit.addSchedulerJob({
@@ -776,9 +813,7 @@ Devvit.addSchedulerJob({
             const queue = await withRetry("getModQueue", () => subreddit.getModQueue({ type: "all", limit: 100 }).all());
             for (const item of queue.filter(isRemovedByReddit)) {
                 try {
-                    await withRetry("queueItem.remove", () => item.remove());
-                    const category = "removedByCategory" in item ? item.removedByCategory : undefined;
-                    console.log(`[QUEUE CLEANUP] Removed ${item.id} from the mod queue: removed by Reddit (Category: ${category ?? "none"}).`);
+                    await clearFromQueue(context, item);
                 } catch (e) {
                     console.error(`[ERROR] Failed to remove ${item.id} (removed by Reddit) from the mod queue:`, e);
                 }

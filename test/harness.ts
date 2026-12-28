@@ -40,12 +40,13 @@ export function settingDefaults(fields: any[]): Record<string, unknown> {
 }
 
 export const BOT = "asimovs-auditor";
-export interface World { post: any, log: string[], run: (name: string) => Promise<void>, submit: () => Promise<void>, answer: (body: string) => Promise<void>, edit: (body: string) => Promise<void>, comments: any[], jobs: { name: string, data: any }[] }
+export interface World { post: any, log: string[], run: (name: string) => Promise<void>, submit: () => Promise<void>, answer: (body: string) => Promise<void>, edit: (body: string) => Promise<void>, cleanQueue: () => Promise<void>, comments: any[], jobs: { name: string, data: any }[] }
 
 export function makeWorld(app: App, options: {
     subreddit: string, settings: Record<string, unknown>, createdAt: string,
     body?: string, flair?: any, url?: string, category?: string, reasons?: { id: string, title: string }[],
     repoCreatedAt?: Record<string, string>,
+    failures?: Record<string, string[]>, // errors for an action on the post ("remove"), one per call
 }): World {
     const log: string[] = [];
     const redisData = new Map<string, string>();
@@ -62,6 +63,11 @@ export function makeWorld(app: App, options: {
     const thing = (id: string, name: string, data: any) => {
         const state = { removed: false, approved: false, removedBy: undefined as string | undefined };
         const act = (what: string) => async (arg?: any) => {
+            const failure = name === "post" ? options.failures?.[what]?.shift() : undefined;
+            if (failure) {
+                log.push(`${name}.${what} failed`);
+                throw new Error(failure);
+            }
             log.push(`${name}.${what} ${arg === undefined ? "" : JSON.stringify(arg)}`.trim());
             if (what === "remove") Object.assign(state, { removed: true, approved: false, removedBy: BOT }), item.removedByCategory = "moderator";
             if (what === "approve") Object.assign(state, { removed: false, approved: true, removedBy: undefined }), item.removedByCategory = undefined;
@@ -69,7 +75,7 @@ export function makeWorld(app: App, options: {
         };
         const item: any = {
             id, ...data, removedByCategory: data.removedByCategory, isRemoved: () => state.removed, isApproved: () => state.approved, isSpam: () => false,
-            ...Object.fromEntries(["remove", "approve", "edit", "lock", "distinguish", "delete", "addRemovalNote"].map(what => [what, act(what)])),
+            ...Object.fromEntries(["remove", "approve", "edit", "lock", "distinguish", "delete", "addRemovalNote", "ignoreReports"].map(what => [what, act(what)])),
         };
         Object.defineProperty(item, "removedBy", { get: () => state.removedBy });
         if (data.removedByCategory) state.removed = true;
@@ -101,6 +107,7 @@ export function makeWorld(app: App, options: {
             getCurrentSubredditName: async () => options.subreddit,
             getCommentById: async (id: string) => comments.find(c => c.id === id),
             getComments: () => ({ all: async () => comments.filter(c => !c.parentId.startsWith("t1_")) }),
+            getCurrentSubreddit: async () => ({ getModQueue: () => ({ all: async () => [post] }) }),
             getSubredditRemovalReasons: async () => options.reasons ?? [],
             submitComment: async ({ id, text }: any) => { log.push(`comment ${text}`); return comment(BOT, "t2_bot", id, text); },
             addModNote: async (note: any) => { log.push(`modnote ${JSON.stringify(note)}`); },
@@ -117,6 +124,7 @@ export function makeWorld(app: App, options: {
     };
     return {
         post, log, comments, jobs, run,
+        cleanQueue: () => app.jobs.queue_cleanup({}, context),
         submit: async () => {
             await app.triggers.PostSubmit({ post: { id: post.id }, author: { name: "someone", accountType: 1 } }, context);
             await run("delayed_post_check");
