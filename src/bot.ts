@@ -1,28 +1,31 @@
-// Asimov's Auditor: moderation bot, made for r/selfhosted and set up for other subreddits in its settings. Every push to main that touches the app is published
-// to Devvit automatically by .github/workflows/publish.yml.
-import { Devvit, type Comment, type Post, type RedditAPIClient, type TriggerContext } from "@devvit/public-api";
-import { detectUnrenderedMarkdown, isUnrenderedMarkdown } from "./lowEffort";
-import { isNoAiAnswer } from "./answers";
-import { exemptionReason } from "./exempt";
-import { fillIn, hasFlair, hasLinkTo, plainFlair, unescapeMarkdown } from "./match";
-import { ANYWHERE, isContentAllowed, type Days } from "./schedule";
-import { LINK_DEFAULTS, SETTINGS, loadSettings, type AppSettings, type RepoHost } from "./settings";
+// Asimov's Auditor: moderation bot, made for r/selfhosted and set up for other subreddits in its settings. This file has what it does
+// on new posts, replies, edits and mod actions, and its scheduled jobs. server.ts connects them to Reddit.
+import type { Comment, Post, RedditClient, RedisClient, SchedulerClient, SettingsClient } from "@devvit/web/server";
+import type {
+    OnCommentSubmitRequest, OnModActionRequest, OnPostSubmitRequest, OnPostUpdateRequest, T1, T3,
+} from "@devvit/web/shared";
+import { detectUnrenderedMarkdown, isUnrenderedMarkdown } from "./lowEffort.ts";
+import { isNoAiAnswer } from "./answers.ts";
+import { exemptionReason } from "./exempt.ts";
+import { fillIn, hasFlair, hasLinkTo, plainFlair, unescapeMarkdown } from "./match.ts";
+import { ANYWHERE, isContentAllowed, type Days } from "./schedule.ts";
+import { LINK_DEFAULTS, changedSettings, loadSettings, type AppSettings, type RepoHost } from "./settings.ts";
 
-Devvit.configure({
-    redditAPI: true,
-    http: true,
-    redis: true,
-});
+// What the handlers need from Reddit. Passed in by server.ts, so the tests can use a fake Reddit.
+export interface Ctx {
+    reddit: RedditClient;
+    redis: Pick<RedisClient, "get" | "set" | "del">;
+    settings: Pick<SettingsClient, "getAll">;
+    scheduler: Pick<SchedulerClient, "runJob" | "listJobs" | "cancelJob">;
+    subredditName: string | undefined;
+}
 
-// Mod-editable settings: switches, limits, removal reasons and every message the bot posts (see settings.ts)
-Devvit.addSettings(SETTINGS);
-
-// The handlers' context, minus the parts that only exist in the UI
-type Ctx = Pick<TriggerContext, "reddit" | "redis" | "settings" | "scheduler" | "subredditName">;
+// What a job was scheduled with
+interface JobData { postId?: string, commentId?: string, hours?: number, staysUp?: boolean }
 
 // Settings are read fresh for every event, so changes apply right away
 async function getSettings(ctx: Ctx): Promise<AppSettings> {
-    const subredditName = ctx.subredditName || await withRetry("getCurrentSubredditName", () => ctx.reddit.getCurrentSubredditName());
+    const subredditName = ctx.subredditName || (await withRetry("getCurrentSubreddit", () => ctx.reddit.getCurrentSubreddit())).name;
     return loadSettings({ getAll: () => withRetry("settings.getAll", () => ctx.settings.getAll()) }, subredditName);
 }
 
@@ -139,6 +142,16 @@ async function withRetry<T>(label: string, fn: () => Promise<T>, attempts = 3): 
     }
 }
 
+const getPost = (ctx: Ctx, id: string) => withRetry("getPostById", () => ctx.reddit.getPostById(id as T3));
+const getComment = (ctx: Ctx, id: string) => withRetry("getCommentById", () => ctx.reddit.getCommentById(id as T1));
+
+// The bot's own username, in lowercase
+async function getAppUsername(ctx: Ctx): Promise<string> {
+    const appUser = await withRetry("getAppUser", () => ctx.reddit.getAppUser());
+    if (!appUser) throw new Error("Couldn't load the app's own account");
+    return appUser.username.toLowerCase();
+}
+
 // Like withRetry, but a final failure is only logged. For finishing touches (pin, lock, ...) that must not stop what comes after them.
 async function bestEffort(label: string, fn: () => Promise<unknown>): Promise<void> {
     try {
@@ -160,15 +173,15 @@ async function submitCommentOnce(ctx: Ctx, postId: string, text: string): Promis
     const startedAt = Date.now();
     for (let attempt = 1; ; attempt++) {
         try {
-            return await ctx.reddit.submitComment({ id: postId, text });
+            return await ctx.reddit.submitComment({ id: postId as T3, text });
         } catch (error) {
             const message = String((error as Error)?.message ?? error);
             console.warn(`[RETRY] submitComment on ${postId} failed (attempt ${attempt}/3): ${message}`);
             await sleep(Math.max(2000, retryDelayMs(message, attempt))); // new comments take a moment to be listed
 
             // If this lookup fails, it throws: without knowing whether the comment exists, trying again could post it twice
-            const appUser = await withRetry("getAppUser", () => ctx.reddit.getAppUser());
-            const [created] = await findBotComments(ctx.reddit, postId, appUser.username.toLowerCase(),
+            const appUsername = await getAppUsername(ctx);
+            const [created] = await findBotComments(ctx.reddit, postId, appUsername,
                 c => c.createdAt.getTime() >= startedAt - 10_000 && isSameText(c.body, text), "new");
             if (created) {
                 console.log(`[COMMENT FOUND] ${created.id} on ${postId} was created despite the error.`);
@@ -405,92 +418,89 @@ function getExemption(post: Post, config: AppSettings, accountType?: unknown): s
 }
 
 // 1. Define the background job that runs AFTER the 5 seconds
-Devvit.addSchedulerJob({
-    name: 'delayed_post_check',
-    onRun: async (event, context) => {
-        try {
-            const postId = event.data!.postId as string;
-            const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
+async function checkNewPost(data: JobData, context: Ctx): Promise<void> {
+    try {
+        const postId = data.postId as string;
+        const post = await getPost(context, postId);
 
-            // Posts by apps never get here (see PostSubmit). The flair has to be checked now, on the freshly loaded post:
-            // Asimov's Awards sets it right after posting.
-            const config = await getSettings(context);
-            if (!config.active) return;
-            const exempt = getExemption(post, config);
-            if (exempt) {
-                console.log(`[SKIPPED] Post ${post.id} is exempt: ${exempt}.`);
-                return;
-            }
-
-            // Posts held by Reddit's filters (e.g. reputation/spam filter) or AutoModerator's filter are waiting in the
-            // mod queue. We still run the full routine on them (so OP gets the AI question), but never remove them for
-            // the AI question (a mod removal would take them out of the queue) and never approve them later.
-            // Anything else that is already removed (by a moderator, the author, Reddit admins, ...) is left alone.
-            const isFiltered = FILTER_REMOVAL_CATEGORIES.includes(post.removedByCategory ?? "");
-            if (!isFiltered && (post.isRemoved() || post.isSpam() || post.removedByCategory)) {
-                console.log(`[SKIPPED] Post ${post.id} was already removed (Category: ${post.removedByCategory ?? "none"}, spam: ${post.isSpam()}, removedBy: ${post.removedBy ?? "none"}). Not interacting.`);
-                return;
-            }
-            if (isFiltered) {
-                console.log(`[FILTERED] Post ${post.id} is held by a filter (Category: ${post.removedByCategory}, spam: ${post.isSpam()}). Running checks, but it will stay in the mod queue.`);
-            }
-
-            // Rule checks (Wednesday-only content, broken formatting, too-new GitHub/GitLab/Codeberg repo)
-            if (await runRuleChecks(context, config, post)) return; // EXIT EARLY: Don't ask the AI question if removed
-
-            if (!config.enabled.enableAiQuestion) {
-                console.log(`[AI QUESTION OFF] Post ${post.id} passed the rule checks; the AI question is turned off in the settings.`);
-                return;
-            }
-
-            if ((config.aiOnlyFlairs.length > 0 && !hasFlair(post.flair, config.aiOnlyFlairs)) || hasFlair(post.flair, config.aiSkipFlairs)) {
-                console.log(`[AI QUESTION SKIPPED] Post ${post.id} isn't asked because of its flair ("${post.flair?.text ?? ""}").`);
-                return;
-            }
-
-            // --- AI QUESTION CHECK (Runs only if the rule checks pass) ---
-            // Ask first, remove second, so a failed call can't leave the post removed without an explanation
-            const hours = config.aiAnswerTimeoutHours;
-            const comment = await submitCommentOnce(context, post.id, config.texts.aiQuestionAsk);
-            const staysUp = config.aiMode !== "remove";
-            await trackAiQuestion(context, post.id, comment.id, staysUp);
-
-            // Remove the post for good if OP doesn't answer in time
-            if (config.aiMode !== "ask") {
-                try {
-                    await context.scheduler.runJob({
-                        name: 'ai_answer_timeout',
-                        data: { postId: post.id, commentId: comment.id, hours, staysUp },
-                        runAt: new Date(Date.now() + hours * 60 * 60 * 1000),
-                    });
-                    console.log(`[TIMEOUT SCHEDULED] Post ${post.id} will be removed in ${hours}h if OP doesn't answer.`);
-                } catch (e) {
-                    console.error(`[ERROR] Failed to schedule ai_answer_timeout for ${post.id}:`, e);
-                }
-            }
-
-            if (isFiltered) {
-                // Already removed by the filter. Don't remove it again, or it would leave the mod queue.
-                console.log(`[POST KEPT IN QUEUE] Post ${post.id} is filtered (Category: ${post.removedByCategory}); not removing, only asking the AI question.`);
-            } else if (staysUp) {
-                console.log(`[POST KEPT UP] Post ${post.id} stays up while OP is asked (mode: ${config.aiMode}).`);
-            } else {
-                await withRetry("post.remove", () => post.remove());
-                console.log(`[POST REMOVED] Post ${post.id} removed pending AI explanation.`);
-            }
-
-            await bestEffort("comment.distinguish", () => comment.distinguish(true));
-            console.log(`[COMMENT PINNED] Pinned comment added to post ${post.id}`);
-
-        } catch (error) {
-            console.error(`[ERROR] in delayed_post_check:`, error);
+        // Posts by apps never get here (see PostSubmit). The flair has to be checked now, on the freshly loaded post:
+        // Asimov's Awards sets it right after posting.
+        const config = await getSettings(context);
+        if (!config.active) return;
+        const exempt = getExemption(post, config);
+        if (exempt) {
+            console.log(`[SKIPPED] Post ${post.id} is exempt: ${exempt}.`);
+            return;
         }
+
+        // Posts held by Reddit's filters (e.g. reputation/spam filter) or AutoModerator's filter are waiting in the
+        // mod queue. We still run the full routine on them (so OP gets the AI question), but never remove them for
+        // the AI question (a mod removal would take them out of the queue) and never approve them later.
+        // Anything else that is already removed (by a moderator, the author, Reddit admins, ...) is left alone.
+        const isFiltered = FILTER_REMOVAL_CATEGORIES.includes(post.removedByCategory ?? "");
+        if (!isFiltered && (post.isRemoved() || post.isSpam() || post.removedByCategory)) {
+            console.log(`[SKIPPED] Post ${post.id} was already removed (Category: ${post.removedByCategory ?? "none"}, spam: ${post.isSpam()}, removedBy: ${post.removedBy ?? "none"}). Not interacting.`);
+            return;
+        }
+        if (isFiltered) {
+            console.log(`[FILTERED] Post ${post.id} is held by a filter (Category: ${post.removedByCategory}, spam: ${post.isSpam()}). Running checks, but it will stay in the mod queue.`);
+        }
+
+        // Rule checks (Wednesday-only content, broken formatting, too-new GitHub/GitLab/Codeberg repo)
+        if (await runRuleChecks(context, config, post)) return; // EXIT EARLY: Don't ask the AI question if removed
+
+        if (!config.enabled.enableAiQuestion) {
+            console.log(`[AI QUESTION OFF] Post ${post.id} passed the rule checks; the AI question is turned off in the settings.`);
+            return;
+        }
+
+        if ((config.aiOnlyFlairs.length > 0 && !hasFlair(post.flair, config.aiOnlyFlairs)) || hasFlair(post.flair, config.aiSkipFlairs)) {
+            console.log(`[AI QUESTION SKIPPED] Post ${post.id} isn't asked because of its flair ("${post.flair?.text ?? ""}").`);
+            return;
+        }
+
+        // --- AI QUESTION CHECK (Runs only if the rule checks pass) ---
+        // Ask first, remove second, so a failed call can't leave the post removed without an explanation
+        const hours = config.aiAnswerTimeoutHours;
+        const comment = await submitCommentOnce(context, post.id, config.texts.aiQuestionAsk);
+        const staysUp = config.aiMode !== "remove";
+        await trackAiQuestion(context, post.id, comment.id, staysUp);
+
+        // Remove the post for good if OP doesn't answer in time
+        if (config.aiMode !== "ask") {
+            try {
+                await context.scheduler.runJob({
+                    name: 'ai_answer_timeout',
+                    data: { postId: post.id, commentId: comment.id, hours, staysUp },
+                    runAt: new Date(Date.now() + hours * 60 * 60 * 1000),
+                });
+                console.log(`[TIMEOUT SCHEDULED] Post ${post.id} will be removed in ${hours}h if OP doesn't answer.`);
+            } catch (e) {
+                console.error(`[ERROR] Failed to schedule ai_answer_timeout for ${post.id}:`, e);
+            }
+        }
+
+        if (isFiltered) {
+            // Already removed by the filter. Don't remove it again, or it would leave the mod queue.
+            console.log(`[POST KEPT IN QUEUE] Post ${post.id} is filtered (Category: ${post.removedByCategory}); not removing, only asking the AI question.`);
+        } else if (staysUp) {
+            console.log(`[POST KEPT UP] Post ${post.id} stays up while OP is asked (mode: ${config.aiMode}).`);
+        } else {
+            await withRetry("post.remove", () => post.remove());
+            console.log(`[POST REMOVED] Post ${post.id} removed pending AI explanation.`);
+        }
+
+        await bestEffort("comment.distinguish", () => comment.distinguish(true));
+        console.log(`[COMMENT PINNED] Pinned comment added to post ${post.id}`);
+
+    } catch (error) {
+        console.error(`[ERROR] in delayed_post_check:`, error);
     }
-});
+}
 
 // The bot's top-level comments on a post that match (used for comments whose ID isn't tracked in Redis)
 async function findBotComments(
-    reddit: RedditAPIClient,
+    reddit: RedditClient,
     postId: string,
     appUsername: string,
     matches: (comment: Comment) => boolean,
@@ -536,7 +546,7 @@ async function isPendingAiQuestion(ctx: Ctx, comment: Comment): Promise<boolean>
 async function getPendingAiQuestions(ctx: Ctx, postId: string, appUsername: string): Promise<Comment[]> {
     const commentId = await ctx.redis.get(postQuestionKey(postId));
     const candidates = commentId
-        ? [await withRetry("getCommentById", () => ctx.reddit.getCommentById(commentId))]
+        ? [await getComment(ctx, commentId)]
         : await findBotComments(ctx.reddit, postId, appUsername, () => true);
     const pending: Comment[] = [];
     for (const comment of candidates) {
@@ -548,7 +558,7 @@ async function getPendingAiQuestions(ctx: Ctx, postId: string, appUsername: stri
 // The bot's "waiting for manual review" notice(s) on a post
 async function getReviewNotices(ctx: Ctx, postId: string, appUsername: string): Promise<Comment[]> {
     const commentId = await ctx.redis.get(reviewNoticeKey(postId));
-    if (commentId) return [await withRetry("getCommentById", () => ctx.reddit.getCommentById(commentId))];
+    if (commentId) return [await getComment(ctx, commentId)];
     const { texts } = await getSettings(ctx);
     return findBotComments(ctx.reddit, postId, appUsername,
         c => c.body.includes(LEGACY_REVIEW_PENDING_MARKER) || isSameText(c.body, texts.reviewPendingMsg));
@@ -657,116 +667,109 @@ async function scheduleApprovalCheck(ctx: Ctx, postId: string): Promise<void> {
     }
 }
 
-Devvit.addSchedulerJob({
-    name: 'verify_approval',
-    onRun: async (event, context) => {
-        const postId = event.data!.postId as string;
-        try {
-            // Cleared by a rule removal in the meantime (e.g. after an edit): leave the post removed
-            if (!(await context.redis.get(reapproveKey(postId)))) return;
-            await context.redis.del(reapproveKey(postId));
+async function verifyApproval(data: JobData, context: Ctx): Promise<void> {
+    const postId = data.postId as string;
+    try {
+        // Cleared by a rule removal in the meantime (e.g. after an edit): leave the post removed
+        if (!(await context.redis.get(reapproveKey(postId)))) return;
+        await context.redis.del(reapproveKey(postId));
 
-            const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
-            const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
-            const removedByBot = post.isRemoved() && (post.removedBy ?? "").toLowerCase() === appUser.username.toLowerCase();
-            if (!removedByBot) {
-                console.log(`[APPROVAL OK] Post ${postId} is still approved (removed: ${post.isRemoved()}, removedBy: ${post.removedBy ?? "none"}, category: ${post.removedByCategory ?? "none"}).`);
-                return;
-            }
-            await withRetry("post.approve", () => post.approve());
-            console.log(`[RE-APPROVED] Post ${postId} was removed by the bot after its approval (remove/approve race). Approved it again.`);
-        } catch (error) {
-            console.error(`[ERROR] in verify_approval for ${postId}:`, error);
+        const post = await getPost(context, postId);
+        const appUsername = await getAppUsername(context);
+        const removedByBot = post.isRemoved() && (post.removedBy ?? "").toLowerCase() === appUsername;
+        if (!removedByBot) {
+            console.log(`[APPROVAL OK] Post ${postId} is still approved (removed: ${post.isRemoved()}, removedBy: ${post.removedBy ?? "none"}, category: ${post.removedByCategory ?? "none"}).`);
+            return;
         }
+        await withRetry("post.approve", () => post.approve());
+        console.log(`[RE-APPROVED] Post ${postId} was removed by the bot after its approval (remove/approve race). Approved it again.`);
+    } catch (error) {
+        console.error(`[ERROR] in verify_approval for ${postId}:`, error);
     }
-});
+}
 
 // Runs the configured number of hours after the AI question was asked. Removes the post for good if OP never answered.
-Devvit.addSchedulerJob({
-    name: 'ai_answer_timeout',
-    onRun: async (event, context) => {
-        try {
-            const postId = event.data!.postId as string;
-            const commentId = event.data!.commentId as string;
-            const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
+async function handleTimeout(data: JobData, context: Ctx): Promise<void> {
+    try {
+        const postId = data.postId as string;
+        const commentId = data.commentId as string;
+        const post = await getPost(context, postId);
 
-            // The question may have been asked before the post was exempt (or before the bot knew about exempt posts)
-            const config = await getSettings(context);
-            const exempt = getExemption(post, config);
-            if (exempt) {
-                console.log(`[TIMEOUT] Post ${post.id} is exempt: ${exempt}. Not interacting.`);
-                return;
-            }
-
-            const botComment = await withRetry("getCommentById", () => context.reddit.getCommentById(commentId));
-
-            // Already answered, expired or withdrawn
-            if (!(await isPendingAiQuestion(context, botComment))) {
-                console.log(`[TIMEOUT] Post ${post.id}: AI question was already handled. Nothing to do.`);
-                return;
-            }
-
-            const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
-            const appUsername = appUser.username.toLowerCase();
-
-            // OP replied, but the reply was never processed (e.g. Reddit API error) or is waiting for manual review
-            const replies = await withRetry("botComment.replies", () => botComment.replies.all());
-            const opReply = replies.find(reply => reply.authorId === post.authorId);
-            if (opReply) {
-                console.log(`[TIMEOUT] Post ${post.id}: OP did reply (${opReply.id}) but it wasn't processed yet. Processing it now instead of removing.`);
-                await handleOpAnswer(context, post, botComment, opReply, appUsername);
-                return;
-            }
-
-            // Reddit took the post down in the meantime. Nobody can approve it anymore, and OP can't fix it either.
-            if (isRemovedByReddit(post)) {
-                await closeAiQuestion(context, botComment.id);
-                console.log(`[TIMEOUT] Post ${post.id} was taken down by Reddit (Category: ${post.removedByCategory}). Not interacting.`);
-                return;
-            }
-
-            // Leave the post alone if someone else already dealt with it
-            const isFiltered = FILTER_REMOVAL_CATEGORIES.includes(post.removedByCategory ?? "");
-            const removedByOtherMod = post.isRemoved() && !isFiltered && typeof post.removedBy === "string" && post.removedBy !== "" && post.removedBy.toLowerCase() !== appUsername;
-            const isUp = !post.isRemoved() && !post.removedByCategory;
-            if (isUp && !(event.data?.staysUp === true && !post.isApproved())) {
-                console.log(`[TIMEOUT] Post ${post.id} is no longer removed (approved by a moderator?). Not removing.`);
-                return;
-            }
-            if (post.removedByCategory === "deleted" || post.removedByCategory === "author" || removedByOtherMod) {
-                console.log(`[TIMEOUT] Post ${post.id} was deleted or removed by someone else (Category: ${post.removedByCategory}, removedBy: ${post.removedBy ?? "none"}). Not interacting.`);
-                return;
-            }
-
-            // Filtered posts and posts that stayed up were never removed by the bot. Remove them now (this also takes
-            // them out of the mod queue).
-            if (isFiltered || isUp) {
-                await withRetry("post.remove", () => post.remove());
-            }
-
-            const texts = config.texts;
-            const hours = typeof event.data?.hours === "number" ? event.data.hours : config.aiAnswerTimeoutHours;
-
-            // Expire the question so a late reply can't approve the post
-            await closeAiQuestion(context, botComment.id);
-            await bestEffort("botComment.edit", () => botComment.edit({ text: texts.aiQuestionExpired }));
-            await bestEffort("botComment.lock", () => botComment.lock());
-            // Approve so the edited comment doesn't show up in (or is cleared from) the mod queue
-            await bestEffort("botComment.approve", () => botComment.approve());
-            await leaveRemovalNote(context, post, config.reasons.reasonNoAnswer, `No answer to AI question within ${hours}h`);
-
-            // New comment (instead of an edit) so OP gets notified
-            const comment = await submitCommentOnce(context, post.id, texts.aiNoAnswerMsg);
-            await bestEffort("comment.distinguish", () => comment.distinguish(true));
-            await bestEffort("comment.lock", () => comment.lock());
-            await bestEffort("comment.approve", () => comment.approve()); // Keep it out of the mod queue
-
-            console.log(`[POST REMOVED] Post ${post.id} removed: AI question not answered within ${hours}h.`);
-        } catch (error) {
-            console.error(`[ERROR] in ai_answer_timeout:`, error);
+        // The question may have been asked before the post was exempt (or before the bot knew about exempt posts)
+        const config = await getSettings(context);
+        const exempt = getExemption(post, config);
+        if (exempt) {
+            console.log(`[TIMEOUT] Post ${post.id} is exempt: ${exempt}. Not interacting.`);
+            return;
         }
+
+        const botComment = await getComment(context, commentId);
+
+        // Already answered, expired or withdrawn
+        if (!(await isPendingAiQuestion(context, botComment))) {
+            console.log(`[TIMEOUT] Post ${post.id}: AI question was already handled. Nothing to do.`);
+            return;
+        }
+
+        const appUsername = await getAppUsername(context);
+
+        // OP replied, but the reply was never processed (e.g. Reddit API error) or is waiting for manual review
+        const replies = await withRetry("botComment.replies", () => botComment.replies.all());
+        const opReply = replies.find(reply => reply.authorId === post.authorId);
+        if (opReply) {
+            console.log(`[TIMEOUT] Post ${post.id}: OP did reply (${opReply.id}) but it wasn't processed yet. Processing it now instead of removing.`);
+            await handleOpAnswer(context, post, botComment, opReply, appUsername);
+            return;
+        }
+
+        // Reddit took the post down in the meantime. Nobody can approve it anymore, and OP can't fix it either.
+        if (isRemovedByReddit(post)) {
+            await closeAiQuestion(context, botComment.id);
+            console.log(`[TIMEOUT] Post ${post.id} was taken down by Reddit (Category: ${post.removedByCategory}). Not interacting.`);
+            return;
+        }
+
+        // Leave the post alone if someone else already dealt with it
+        const isFiltered = FILTER_REMOVAL_CATEGORIES.includes(post.removedByCategory ?? "");
+        const removedByOtherMod = post.isRemoved() && !isFiltered && typeof post.removedBy === "string" && post.removedBy !== "" && post.removedBy.toLowerCase() !== appUsername;
+        const isUp = !post.isRemoved() && !post.removedByCategory;
+        if (isUp && !(data.staysUp === true && !post.isApproved())) {
+            console.log(`[TIMEOUT] Post ${post.id} is no longer removed (approved by a moderator?). Not removing.`);
+            return;
+        }
+        if (post.removedByCategory === "deleted" || post.removedByCategory === "author" || removedByOtherMod) {
+            console.log(`[TIMEOUT] Post ${post.id} was deleted or removed by someone else (Category: ${post.removedByCategory}, removedBy: ${post.removedBy ?? "none"}). Not interacting.`);
+            return;
+        }
+
+        // Filtered posts and posts that stayed up were never removed by the bot. Remove them now (this also takes
+        // them out of the mod queue).
+        if (isFiltered || isUp) {
+            await withRetry("post.remove", () => post.remove());
+        }
+
+        const texts = config.texts;
+        const hours = typeof data.hours === "number" ? data.hours : config.aiAnswerTimeoutHours;
+
+        // Expire the question so a late reply can't approve the post
+        await closeAiQuestion(context, botComment.id);
+        await bestEffort("botComment.edit", () => botComment.edit({ text: texts.aiQuestionExpired }));
+        await bestEffort("botComment.lock", () => botComment.lock());
+        // Approve so the edited comment doesn't show up in (or is cleared from) the mod queue
+        await bestEffort("botComment.approve", () => botComment.approve());
+        await leaveRemovalNote(context, post, config.reasons.reasonNoAnswer, `No answer to AI question within ${hours}h`);
+
+        // New comment (instead of an edit) so OP gets notified
+        const comment = await submitCommentOnce(context, post.id, texts.aiNoAnswerMsg);
+        await bestEffort("comment.distinguish", () => comment.distinguish(true));
+        await bestEffort("comment.lock", () => comment.lock());
+        await bestEffort("comment.approve", () => comment.approve()); // Keep it out of the mod queue
+
+        console.log(`[POST REMOVED] Post ${post.id} removed: AI question not answered within ${hours}h.`);
+    } catch (error) {
+        console.error(`[ERROR] in ai_answer_timeout:`, error);
     }
-});
+}
 
 // Was this post/comment taken down by Reddit ("[ Removed by Reddit ]")?
 function isRemovedByReddit(item: Post | Comment): boolean {
@@ -801,29 +804,26 @@ async function clearFromQueue(ctx: Ctx, item: Post | Comment): Promise<void> {
 
 // Runs every 15 minutes: re-reads the mod queue and removes everything Reddit already took down,
 // so "[ Removed by Reddit ]" items don't sit in the queue
-Devvit.addSchedulerJob({
-    name: 'queue_cleanup',
-    onRun: async (_event, context) => {
-        try {
-            const { active, enabled } = await getSettings(context);
-            if (!active || !enabled.enableQueueCleanup) return;
-            const subreddit = await withRetry("getCurrentSubreddit", () => context.reddit.getCurrentSubreddit());
-            const queue = await withRetry("getModQueue", () => subreddit.getModQueue({ type: "all", limit: 100 }).all());
-            for (const item of queue.filter(isRemovedByReddit)) {
-                try {
-                    await clearFromQueue(context, item);
-                } catch (e) {
-                    console.error(`[ERROR] Failed to remove ${item.id} (removed by Reddit) from the mod queue:`, e);
-                }
+async function cleanQueue(context: Ctx): Promise<void> {
+    try {
+        const { active, enabled } = await getSettings(context);
+        if (!active || !enabled.enableQueueCleanup) return;
+        const subreddit = await withRetry("getCurrentSubreddit", () => context.reddit.getCurrentSubreddit());
+        const queue = await withRetry("getModQueue", () => subreddit.getModQueue({ type: "all", limit: 100 }).all());
+        for (const item of queue.filter(isRemovedByReddit)) {
+            try {
+                await clearFromQueue(context, item);
+            } catch (e) {
+                console.error(`[ERROR] Failed to remove ${item.id} (removed by Reddit) from the mod queue:`, e);
             }
-        } catch (error) {
-            console.error(`[ERROR] in queue_cleanup:`, error);
         }
+    } catch (error) {
+        console.error(`[ERROR] in queue_cleanup:`, error);
     }
-});
+}
 
 // (Re)start the queue_cleanup cron job whenever the app is installed or upgraded
-async function scheduleQueueCleanup(context: { scheduler: Devvit.Context["scheduler"] }): Promise<void> {
+async function scheduleQueueCleanup(context: Ctx): Promise<void> {
     try {
         for (const job of await context.scheduler.listJobs()) {
             if (job.name === "queue_cleanup") await context.scheduler.cancelJob(job.id);
@@ -834,92 +834,82 @@ async function scheduleQueueCleanup(context: { scheduler: Devvit.Context["schedu
         console.error(`[ERROR] Failed to schedule queue_cleanup:`, e);
     }
 }
-Devvit.addTrigger({ event: "AppInstall", onEvent: async (_event, context) => scheduleQueueCleanup(context) });
-Devvit.addTrigger({ event: "AppUpgrade", onEvent: async (_event, context) => scheduleQueueCleanup(context) });
 
 // 2. TRIGGER: When a new post is submitted
-Devvit.addTrigger({
-    event: "PostSubmit",
-    async onEvent(event, context) {
-        const postV2 = event.post;
-        if (!postV2) return;
+async function onPostSubmit(event: OnPostSubmitRequest, context: Ctx): Promise<void> {
+    const postV2 = event.post;
+    if (!postV2) return;
 
-        try {
-            // Decided here because only the event knows the author's account type. The value is logged to find out
-            // whether Reddit really fills it in; if it doesn't, the exempt accounts in the settings still work.
-            const { name: authorName, accountType } = event.author ?? {};
-            console.log(`[NEW POST] ${postV2.id} by u/${authorName ?? "unknown"}, account type: ${JSON.stringify(accountType)}.`);
-            const config = await getSettings(context);
-            if (!config.active) {
-                console.log(`[INACTIVE] Not checking ${postV2.id}. Turn the bot on in its settings.`);
-                return;
-            }
-            const exempt = exemptionReason({ authorName, accountType }, config);
-            if (exempt) {
-                console.log(`[SKIPPED] Post ${postV2.id} is exempt: ${exempt}.`);
-                return;
-            }
-
-            console.log(`[SCHEDULING] Sending post ${postV2.id} to background queue. Waiting 5 seconds...`);
-            
-            // This schedules the background job to run 5 seconds from right now.
-            await context.scheduler.runJob({
-                name: 'delayed_post_check',
-                data: { postId: postV2.id },
-                runAt: new Date(Date.now() + 5000) 
-            });
-
-        } catch (error) {
-            console.error(`[ERROR] Failed to schedule job for ${postV2.id}:`, error);
+    try {
+        // Decided here because only the event knows the author's account type. The value is logged to find out
+        // whether Reddit really fills it in; if it doesn't, the exempt accounts in the settings still work.
+        const { name: authorName, accountType } = event.author ?? {};
+        console.log(`[NEW POST] ${postV2.id} by u/${authorName ?? "unknown"}, account type: ${JSON.stringify(accountType)}.`);
+        const config = await getSettings(context);
+        if (!config.active) {
+            console.log(`[INACTIVE] Not checking ${postV2.id}. Turn the bot on in its settings.`);
+            return;
         }
+        const exempt = exemptionReason({ authorName, accountType }, config);
+        if (exempt) {
+            console.log(`[SKIPPED] Post ${postV2.id} is exempt: ${exempt}.`);
+            return;
+        }
+
+        console.log(`[SCHEDULING] Sending post ${postV2.id} to background queue. Waiting 5 seconds...`);
+        
+        // This schedules the background job to run 5 seconds from right now.
+        await context.scheduler.runJob({
+            name: 'delayed_post_check',
+            data: { postId: postV2.id },
+            runAt: new Date(Date.now() + 5000) 
+        });
+
+    } catch (error) {
+        console.error(`[ERROR] Failed to schedule job for ${postV2.id}:`, error);
     }
-});
+}
 
 // 3. TRIGGER: When a new comment is submitted
-Devvit.addTrigger({
-    event: "CommentSubmit",
-    async onEvent(event, context) {
-        const commentEvent = event.comment;
-        if (!commentEvent) return;
+async function onCommentSubmit(event: OnCommentSubmitRequest, context: Ctx): Promise<void> {
+    const commentEvent = event.comment;
+    if (!commentEvent) return;
 
-        // Cheap pre-filters using the event payload, so we don't make API calls for every comment in the sub.
-        // Only replies to other comments (parent ID starts with "t1_") can be answers to the bot's question.
-        if (!commentEvent.parentId?.startsWith("t1_")) return;
-        // Only the Original Poster (OP) can answer the question.
-        // (IDs are normalized because the event payload may or may not include the "t2_" prefix.)
-        const stripT2 = (id: string) => id.replace(/^t2_/, "");
-        if (event.author?.id && event.post?.authorId && stripT2(event.author.id) !== stripT2(event.post.authorId)) return;
+    // Cheap pre-filters using the event payload, so we don't make API calls for every comment in the sub.
+    // Only replies to other comments (parent ID starts with "t1_") can be answers to the bot's question.
+    if (!commentEvent.parentId?.startsWith("t1_")) return;
+    // Only the Original Poster (OP) can answer the question.
+    // (IDs are normalized because the event payload may or may not include the "t2_" prefix.)
+    const stripT2 = (id: string) => id.replace(/^t2_/, "");
+    if (event.author?.id && event.post?.authorId && stripT2(event.author.id) !== stripT2(event.post.authorId)) return;
 
-        try {
-            const fullComment = await withRetry("getCommentById", () => context.reddit.getCommentById(commentEvent.id));
-            const post = await withRetry("getPostById", () => context.reddit.getPostById(fullComment.postId));
+    try {
+        const fullComment = await getComment(context, commentEvent.id);
+        const post = await getPost(context, fullComment.postId);
 
-            // Check if the person commenting is the Original Poster (OP)
-            if (fullComment.authorId === post.authorId) {
+        // Check if the person commenting is the Original Poster (OP)
+        if (fullComment.authorId === post.authorId) {
 
-                // Check if the OP is replying to a comment (parent ID starts with "t1_")
-                if (fullComment.parentId.startsWith("t1_")) {
-                    const parentComment = await withRetry("getCommentById(parent)", () => context.reddit.getCommentById(fullComment.parentId));
+            // Check if the OP is replying to a comment (parent ID starts with "t1_")
+            if (fullComment.parentId.startsWith("t1_")) {
+                const parentComment = await getComment(context, fullComment.parentId);
 
-                    // SECURITY: Only the bot's own AI question counts. Otherwise OP could post a comment
-                    // containing the question text and reply to it to self-approve.
-                    const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
-                    const appUsername = appUser.username.toLowerCase();
-                    if (parentComment.authorName.toLowerCase() === appUsername && await isPendingAiQuestion(context, parentComment)) {
-                        await handleOpAnswer(context, post, parentComment, fullComment, appUsername, commentEvent.spam);
-                    }
+                // SECURITY: Only the bot's own AI question counts. Otherwise OP could post a comment
+                // containing the question text and reply to it to self-approve.
+                const appUsername = await getAppUsername(context);
+                if (parentComment.authorName.toLowerCase() === appUsername && await isPendingAiQuestion(context, parentComment)) {
+                    await handleOpAnswer(context, post, parentComment, fullComment, appUsername, commentEvent.spam);
                 }
             }
-        } catch (error) {
-            console.error(`[ERROR] Failed to process CommentSubmit for ${commentEvent.id}:`, error);
         }
+    } catch (error) {
+        console.error(`[ERROR] Failed to process CommentSubmit for ${commentEvent.id}:`, error);
     }
-});
+}
 
 // Run the rule checks again on whatever was added since `previousBody`. The caller checks that the post isn't exempt.
 async function recheckEditedPost(ctx: Ctx, config: AppSettings, post: Post, previousBody: string): Promise<void> {
-    const appUser = await withRetry("getAppUser", () => ctx.reddit.getAppUser());
-    const appUsername = appUser.username.toLowerCase();
+    const appUsername = await getAppUsername(ctx);
 
     // Leave posts alone that were deleted, removed by Reddit admins, or removed by a human moderator
     const isFiltered = FILTER_REMOVAL_CATEGORIES.includes(post.removedByCategory ?? "");
@@ -963,84 +953,103 @@ async function scheduleEarlyEditCheck(ctx: Ctx, post: Post, previousBody: string
     }
 }
 
-Devvit.addSchedulerJob({
-    name: 'early_edit_check',
-    onRun: async (event, context) => {
-        const postId = event.data!.postId as string;
-        try {
-            const saved = await context.redis.get(earlyEditKey(postId));
-            if (!saved) return;
-            // Deleted before the post is loaded: edits from now on are checked by the trigger again
-            await context.redis.del(earlyEditKey(postId));
+async function checkEarlyEdit(data: JobData, context: Ctx): Promise<void> {
+    const postId = data.postId as string;
+    try {
+        const saved = await context.redis.get(earlyEditKey(postId));
+        if (!saved) return;
+        // Deleted before the post is loaded: edits from now on are checked by the trigger again
+        await context.redis.del(earlyEditKey(postId));
 
-            const previousBody = JSON.parse(saved) as string;
-            const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
-            if ((post.body ?? "") === previousBody) return;
-            const config = await getSettings(context);
-            if (!config.active || !config.enabled.enableEditRechecks) return;
-            // Posts by apps never get here (see PostUpdate), but the flair may be new
-            const exempt = getExemption(post, config);
-            if (exempt) {
-                console.log(`[EDIT SKIPPED] Post ${post.id} is exempt: ${exempt}.`);
-                return;
-            }
-            await recheckEditedPost(context, config, post, previousBody);
-        } catch (error) {
-            console.error(`[ERROR] in early_edit_check for ${postId}:`, error);
+        const previousBody = JSON.parse(saved) as string;
+        const post = await getPost(context, postId);
+        if ((post.body ?? "") === previousBody) return;
+        const config = await getSettings(context);
+        if (!config.active || !config.enabled.enableEditRechecks) return;
+        // Posts by apps never get here (see PostUpdate), but the flair may be new
+        const exempt = getExemption(post, config);
+        if (exempt) {
+            console.log(`[EDIT SKIPPED] Post ${post.id} is exempt: ${exempt}.`);
+            return;
         }
+        await recheckEditedPost(context, config, post, previousBody);
+    } catch (error) {
+        console.error(`[ERROR] in early_edit_check for ${postId}:`, error);
     }
-});
+}
 
 // 4. TRIGGER: When a post is edited, run the rule checks again on whatever the edit added
 // (e.g. a link to a brand-new GitHub repo added after the bot's first check)
-Devvit.addTrigger({
-    event: "PostUpdate",
-    async onEvent(event, context) {
-        const postId = event.post?.id;
-        if (!postId) return;
+async function onPostUpdate(event: OnPostUpdateRequest, context: Ctx): Promise<void> {
+    const postId = event.post?.id;
+    if (!postId) return;
 
-        try {
-            const post = await withRetry("getPostById", () => context.reddit.getPostById(postId));
-            // Only body edits matter (title and links can't be edited)
-            if ((post.body ?? "") === (event.previousBody ?? "")) return;
-            const config = await getSettings(context);
-            if (!config.active || !config.enabled.enableEditRechecks) return;
-            const accountType = event.author?.accountType;
-            const exempt = getExemption(post, config, accountType);
-            if (exempt) {
-                console.log(`[EDIT SKIPPED] Post ${post.id} is exempt: ${exempt} (account type: ${JSON.stringify(accountType)}).`);
-                return;
-            }
-
-            // An early edit is still waiting for its check, which will cover this edit too
-            if (await context.redis.get(earlyEditKey(post.id))) return;
-            const previousBody = event.previousBody ?? "";
-            if (Date.now() - post.createdAt.getTime() < EARLY_EDIT_MS) {
-                await scheduleEarlyEditCheck(context, post, previousBody);
-                return;
-            }
-            await recheckEditedPost(context, config, post, previousBody);
-        } catch (error) {
-            console.error(`[ERROR] Failed to process PostUpdate for ${postId}:`, error);
+    try {
+        const post = await getPost(context, postId);
+        // Only body edits matter (title and links can't be edited)
+        if ((post.body ?? "") === (event.previousBody ?? "")) return;
+        const config = await getSettings(context);
+        if (!config.active || !config.enabled.enableEditRechecks) return;
+        const accountType = event.author?.accountType;
+        const exempt = getExemption(post, config, accountType);
+        if (exempt) {
+            console.log(`[EDIT SKIPPED] Post ${post.id} is exempt: ${exempt} (account type: ${JSON.stringify(accountType)}).`);
+            return;
         }
+
+        // An early edit is still waiting for its check, which will cover this edit too
+        if (await context.redis.get(earlyEditKey(post.id))) return;
+        const previousBody = event.previousBody ?? "";
+        if (Date.now() - post.createdAt.getTime() < EARLY_EDIT_MS) {
+            await scheduleEarlyEditCheck(context, post, previousBody);
+            return;
+        }
+        await recheckEditedPost(context, config, post, previousBody);
+    } catch (error) {
+        console.error(`[ERROR] Failed to process PostUpdate for ${postId}:`, error);
     }
-});
+}
 
 // 5. TRIGGER: When a post gets approved, delete the bot's "waiting for manual review" notice
-Devvit.addTrigger({
-    event: "ModAction",
-    async onEvent(event, context) {
-        if (event.action !== "approvelink") return;
-        const postId = event.targetPost?.id;
-        if (!postId) return;
+async function onModAction(event: OnModActionRequest, context: Ctx): Promise<void> {
+    if (event.action !== "approvelink") return;
+    const postId = event.targetPost?.id;
+    if (!postId) return;
 
-        try {
-            const appUser = await withRetry("getAppUser", () => context.reddit.getAppUser());
-            await deleteReviewNotices(context, postId, appUser.username.toLowerCase(), `approved by u/${event.moderator?.name ?? "unknown"}`);
-        } catch (error) {
-            console.error(`[ERROR] Failed to process ModAction for ${postId}:`, error);
-        }
+    try {
+        const appUsername = await getAppUsername(context);
+        await deleteReviewNotices(context, postId, appUsername, `approved by u/${event.moderator?.name ?? "unknown"}`);
+    } catch (error) {
+        console.error(`[ERROR] Failed to process ModAction for ${postId}:`, error);
     }
-});
+}
 
-export default Devvit;
+// Runs whenever the app is installed or updated
+async function setUp(context: Ctx): Promise<void> {
+    await scheduleQueueCleanup(context);
+    try {
+        const changed = changedSettings(await context.settings.getAll());
+        const { active } = await getSettings(context);
+        console.log(`[SETTINGS] Active: ${active}. Changed from the defaults: ${changed.join(", ") || "none"}.`);
+    } catch (e) {
+        console.error(`[ERROR] Failed to read the settings:`, e);
+    }
+}
+
+// The names are also in devvit.json. Jobs keep their name while they wait, so renaming one would lose the waiting ones.
+export const JOBS: Record<string, (data: JobData, context: Ctx) => Promise<void>> = {
+    delayed_post_check: checkNewPost,
+    verify_approval: verifyApproval,
+    ai_answer_timeout: handleTimeout,
+    early_edit_check: checkEarlyEdit,
+    queue_cleanup: (_data, context) => cleanQueue(context),
+};
+
+export const TRIGGERS = {
+    onPostSubmit,
+    onPostUpdate,
+    onCommentSubmit,
+    onModAction,
+    onAppInstall: (_event: unknown, context: Ctx) => setUp(context),
+    onAppUpgrade: (_event: unknown, context: Ctx) => setUp(context),
+};

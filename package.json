@@ -5,20 +5,22 @@
   "license": "BSD-3-Clause",
   "type": "module",
   "scripts": {
-    "deploy": "devvit upload",
-    "dev": "dotenv -e .env -- devvit playtest",
-    "login": "devvit login",
-    "launch": "devvit publish",
+    "build": "node tools/build.mjs",
+    "settings": "node --experimental-strip-types tools/settings.ts",
+    "dev": "node node_modules/devvit/bin/devvit.js playtest",
+    "login": "node node_modules/devvit/bin/devvit.js login",
     "test": "node --experimental-strip-types --test \"test/*.test.ts\"",
-    "type-check": "tsc -p ."
-  },
-  "dependencies": {
-    "@devvit/public-api": "0.15.4"
+    "type-check": "node node_modules/typescript/bin/tsc -p ."
   },
   "devDependencies": {
-    "devvit": "0.15.4",
-    "dotenv-cli": "8.0.0",
+    "@types/node": "24.13.3",
+    "devvit": "0.15.9",
     "esbuild": "0.25.9",
     "typescript": "5.8.3"
+  },
+  "dependencies": {
+    "@devvit/web": "0.15.9",
+    "@hono/node-server": "2.1.11",
+    "hono": "5.0.0"
   }
 }

@@ -3,12 +3,28 @@
 // (developers.reddit.com → the subreddit → Asimov's Auditor → Settings) without a new release.
 // The values here are the defaults, used for settings that were never saved (and for empty messages).
 //
+// The settings page itself is in devvit.json. After changing SETTINGS, run "npm run settings" to update it.
+//
 // Setting names and their defaults must stay as they are: the app can't change saved settings, so renaming one resets it,
 // and another default changes the bot in every subreddit where the setting was never saved.
 
-import type { SettingsFormField } from "@devvit/public-api";
 import { fillIn } from "./match.ts";
 import { ANYWHERE, isTimeZone, parseDays, type Days } from "./schedule.ts";
+
+// A field on the settings page
+interface BaseField<Type extends string, Value> {
+    type: Type;
+    name: string;
+    label: string;
+    helpText?: string;
+    defaultValue: Value;
+    // Returns what's wrong with a value. Called when a moderator saves the settings.
+    onValidate?: (event: { value: Value | undefined }) => string | undefined;
+}
+interface Options { options: { label: string, value: string }[] }
+export type SettingsField = BaseField<"string" | "paragraph", string> | BaseField<"number", number> | BaseField<"boolean", boolean>
+    | (BaseField<"select", string> & Options) | (BaseField<"multiSelect", string[]> & Options);
+export interface SettingsGroup { type: "group", label: string, helpText?: string, fields: SettingsField[] }
 
 // remove: remove the post until OP answers. keep: leave it up, and remove it if OP doesn't answer in time.
 // ask: leave it up either way.
@@ -161,7 +177,7 @@ const FLAIR_LIST_HINT = "Comma-separated flair texts or template IDs. A text als
 const DAYS_HINT = "Weekdays, dates or ranges, separated by commas: \"Wednesday\", \"Friday to Sunday\", \"1st\", \"12-24 to 12-26\" (month-day), \"2027-01-15\" or \"never\".";
 const REASON_HINT = "Title or ID of one of your subreddit's removal reasons. Empty, or not found: the bot leaves a normal mod note instead.";
 
-function textField(name: string, label: string, helpText: string, defaultValue: string): SettingsFormField {
+function textField(name: string, label: string, helpText: string, defaultValue: string): SettingsField {
     return {
         type: "paragraph",
         name,
@@ -172,15 +188,15 @@ function textField(name: string, label: string, helpText: string, defaultValue: 
     };
 }
 
-function messageField(name: TextKey, label: string, helpText: string): SettingsFormField {
+function messageField(name: TextKey, label: string, helpText: string): SettingsField {
     return textField(name, label, helpText, TEXT_DEFAULTS[name]);
 }
 
-function stringField(name: string, label: string, helpText: string, defaultValue = ""): SettingsFormField {
+function stringField(name: string, label: string, helpText: string, defaultValue = ""): SettingsField {
     return { type: "string", name, label, helpText, defaultValue };
 }
 
-function daysField(name: string, label: string, helpText: string, defaultValue = ""): SettingsFormField {
+function daysField(name: string, label: string, helpText: string, defaultValue = ""): SettingsField {
     return {
         type: "string",
         name,
@@ -194,11 +210,11 @@ function daysField(name: string, label: string, helpText: string, defaultValue =
     };
 }
 
-function switchField(name: SwitchKey, label: string, helpText: string): SettingsFormField {
+function switchField(name: SwitchKey, label: string, helpText: string): SettingsField {
     return { type: "boolean", name, label, helpText, defaultValue: SWITCH_DEFAULTS[name] };
 }
 
-function numberField(name: keyof typeof LIMIT_DEFAULTS, label: string, helpText: string, min: number, max: number): SettingsFormField {
+function numberField(name: keyof typeof LIMIT_DEFAULTS, label: string, helpText: string, min: number, max: number): SettingsField {
     return {
         type: "number",
         name,
@@ -210,7 +226,7 @@ function numberField(name: keyof typeof LIMIT_DEFAULTS, label: string, helpText:
     };
 }
 
-function flairRuleGroup(n: number): SettingsFormField {
+function flairRuleGroup(n: number): SettingsGroup {
     return {
         type: "group",
         label: `Flair rule ${n}`,
@@ -225,7 +241,7 @@ function flairRuleGroup(n: number): SettingsFormField {
 }
 
 // The settings page, grouped by feature
-export const SETTINGS: SettingsFormField[] = [
+export const SETTINGS: SettingsGroup[] = [
     {
         type: "group",
         label: "General",
@@ -240,7 +256,7 @@ export const SETTINGS: SettingsFormField[] = [
                     { label: "On", value: "on" },
                     { label: "Off", value: "off" },
                 ],
-                defaultValue: ["auto"],
+                defaultValue: "auto",
             },
             {
                 type: "string",
@@ -270,12 +286,11 @@ export const SETTINGS: SettingsFormField[] = [
         fields: [
             switchField("enableRepoAgeCheck", "Check the age of linked repositories", "Works with public repositories on GitHub. GitLab and Codeberg don't work yet, because Reddit hasn't approved these two sites."),
             {
-                type: "select",
+                type: "multiSelect",
                 name: "projectHosts",
                 label: "Sites to check",
                 helpText: "GitLab and Codeberg start working once Reddit approves them.",
                 options: REPO_HOSTS.map(host => ({ label: host, value: host })),
-                multiSelect: true,
                 defaultValue: [...REPO_HOSTS],
             },
             numberField("minRepoAgeMonths", "Minimum repo age (months)", "Posts linking to younger repositories are removed.", 0, 36),
@@ -301,7 +316,7 @@ export const SETTINGS: SettingsFormField[] = [
                     { label: "Stays up, but removed if OP doesn't answer in time", value: "keep" },
                     { label: "Always stays up", value: "ask" },
                 ],
-                defaultValue: ["remove"],
+                defaultValue: "remove",
             },
             numberField("aiAnswerTimeoutHours", "Time to answer (hours)", "The post is removed if OP doesn't answer within this time.", 1, 72),
             stringField("aiOnlyFlairs", "Only ask posts with these flairs", `Empty: ask every post. ${FLAIR_LIST_HINT}`),
@@ -362,6 +377,20 @@ export const SETTINGS: SettingsFormField[] = [
         ],
     },
 ];
+
+// The names of the settings a moderator changed. Logged on every update, to notice if saved settings got lost.
+export function changedSettings(saved: Record<string, unknown>): string[] {
+    const normalize = (value: unknown) => JSON.stringify([value].flat().map(item => String(item).replace(/\s+/g, " ").trim()).sort());
+    return SETTINGS.flatMap(group => group.fields)
+        .filter(field => saved[field.name] !== undefined && normalize(saved[field.name]) !== normalize(field.defaultValue))
+        .map(field => field.name);
+}
+
+// Used by server.ts: what's wrong with the new value of a setting
+export function validateSetting(name: string, value: unknown): string | undefined {
+    const field = SETTINGS.flatMap(group => group.fields).find(f => f.name === name);
+    return (field?.onValidate as ((event: { value: unknown }) => string | undefined) | undefined)?.({ value });
+}
 
 function list(value: string): string[] {
     return value.split(",").map(item => item.trim()).filter(item => item !== "");

@@ -4,14 +4,16 @@
 npm install
 npm test
 npm run type-check
+npm run settings # after changing the settings page
 npm run login    # once
 npm run dev      # playtest on a test subreddit
 ```
 
-If a parent folder's name contains a colon, npm can't find the tools by name. Call them by path then, for example `node node_modules/typescript/bin/tsc -p .`.
+The scripts call the tools by path instead of by name, because npm can't find them when a parent folder's name contains a colon.
 
-- `src/main.ts`: what happens on new posts, replies and edits, and the scheduled jobs.
-- `src/settings.ts`: every setting, its default and the messages. Setting names and defaults must stay as they are, see the comment at the top.
+- `src/bot.ts`: what happens on new posts, replies and edits, and the scheduled jobs.
+- `src/server.ts`: the addresses Reddit calls for all of that. They're listed in `devvit.json`.
+- `src/settings.ts`: every setting, its default and the messages. `npm run settings` copies the settings page into `devvit.json`, and a test fails if that was forgotten. Setting names and defaults must stay as they are, see the comment at the top.
 - `src/schedule.ts`: days like "Friday to Sunday". `src/match.ts`: flairs, links and placeholders. `src/exempt.ts`: posts the bot leaves alone. `src/answers.ts`: "No AI" answers. `src/lowEffort.ts`: broken formatting.
 - `test/harness.ts` runs the real bot against a small fake Reddit.
 

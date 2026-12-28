@@ -1,37 +1,20 @@
-// Runs the real bot (src/main.ts) against a small fake Reddit and records everything it does.
+// Runs the real bot (src/bot.ts) against a small fake Reddit and records everything it does.
 import { mock } from "node:test";
 import { build } from "esbuild";
 
-const STUB = `
-export const Scope = new Proxy({}, { get: (_, key) => key });
-export const app = { jobs: {}, triggers: {}, settings: [], fetch: undefined };
-export const Devvit = {
-    configure() {},
-    addSettings: fields => { app.settings = fields; },
-    addSchedulerJob: job => { app.jobs[job.name] = job.onRun; },
-    addTrigger: trigger => { app.triggers[trigger.event] = trigger.onEvent; },
-};`;
+export interface App { jobs: Record<string, Function>, triggers: Record<string, Function>, settings: any[], fake: { fetch: any } }
 
-export interface App { jobs: Record<string, Function>, triggers: Record<string, Function>, settings: any[], fetch: any }
-
-export async function loadApp(entry = "src/main.ts"): Promise<App> {
+export async function loadApp(): Promise<App> {
     const result = await build({
-        stdin: { contents: `import "./${entry}"; export { app } from "@devvit/public-api";`, resolveDir: process.cwd() },
+        stdin: { contents: `export { JOBS as jobs, TRIGGERS as triggers } from "./src/bot.ts"; export { SETTINGS as settings } from "./src/settings.ts"; export const fake = {};`, resolveDir: process.cwd() },
         // The bot's own console and fetch, so tests don't replace the global ones
-        banner: { js: "const console = { log() {}, warn() {}, error() {} }; const fakeFetch = (...args) => app.fetch(...args);" },
+        banner: { js: "const console = { log() {}, warn() {}, error() {} }; const fakeFetch = (...args) => fake.fetch(...args);" },
         define: { fetch: "fakeFetch" },
         bundle: true, write: false, format: "esm", platform: "node", logLevel: "error",
-        plugins: [{
-            name: "fake-devvit",
-            setup(b) {
-                b.onResolve({ filter: /^@devvit\// }, () => ({ path: "stub", namespace: "fake" }));
-                b.onLoad({ filter: /.*/, namespace: "fake" }, () => ({ contents: STUB }));
-            },
-        }],
     });
     // The comment makes every import a new copy
     const code = result.outputFiles[0].text + `\n// ${Math.random()}`;
-    return (await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`)).app;
+    return await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
 }
 
 // What Devvit returns for settings that were never saved
@@ -54,7 +37,7 @@ export function makeWorld(app: App, options: {
     const comments: any[] = [];
     mock.timers.reset();
     mock.timers.enable({ apis: ["Date"], now: new Date(options.createdAt) });
-    app.fetch = async (url: string) => {
+    app.fake.fetch = async (url: string) => {
         log.push(`fetch ${url}`);
         const created = Object.entries(options.repoCreatedAt ?? {}).find(([name]) => decodeURIComponent(url).includes(name))?.[1];
         return { ok: created !== undefined, status: created ? 200 : 404, statusText: "", json: async () => ({ created_at: created }) };
@@ -104,10 +87,9 @@ export function makeWorld(app: App, options: {
         reddit: {
             getPostById: async () => post,
             getAppUser: async () => ({ username: BOT }),
-            getCurrentSubredditName: async () => options.subreddit,
             getCommentById: async (id: string) => comments.find(c => c.id === id),
             getComments: () => ({ all: async () => comments.filter(c => !c.parentId.startsWith("t1_")) }),
-            getCurrentSubreddit: async () => ({ getModQueue: () => ({ all: async () => [post] }) }),
+            getCurrentSubreddit: async () => ({ name: options.subreddit, getModQueue: () => ({ all: async () => [post] }) }),
             getSubredditRemovalReasons: async () => options.reasons ?? [],
             submitComment: async ({ id, text }: any) => { log.push(`comment ${text}`); return comment(BOT, "t2_bot", id, text); },
             addModNote: async (note: any) => { log.push(`modnote ${JSON.stringify(note)}`); },
@@ -120,25 +102,25 @@ export function makeWorld(app: App, options: {
         const runAt = (job as any).runAt as Date;
         if (runAt.getTime() > Date.now()) mock.timers.setTime(runAt.getTime());
         log.push(`run ${name}`);
-        await app.jobs[name]({ data: job.data }, context);
+        await app.jobs[name](job.data, context);
     };
     return {
         post, log, comments, jobs, run,
         cleanQueue: () => app.jobs.queue_cleanup({}, context),
         submit: async () => {
-            await app.triggers.PostSubmit({ post: { id: post.id }, author: { name: "someone", accountType: 1 } }, context);
+            await app.triggers.onPostSubmit({ post: { id: post.id }, author: { name: "someone", accountType: 1 } }, context);
             await run("delayed_post_check");
         },
         answer: async body => {
             const question = comments.find(c => c.authorName === BOT);
             if (!question) return;
             const reply = comment("someone", "t2_op", question.id, body);
-            await app.triggers.CommentSubmit({ comment: { id: reply.id, parentId: reply.parentId, spam: false }, author: { id: "t2_op" }, post: { authorId: "t2_op" } }, context);
+            await app.triggers.onCommentSubmit({ comment: { id: reply.id, parentId: reply.parentId, spam: false }, author: { id: "t2_op" }, post: { authorId: "t2_op" } }, context);
         },
         edit: async body => {
             const previousBody = post.body;
             post.body = body;
-            await app.triggers.PostUpdate({ post: { id: post.id }, previousBody, author: { accountType: 1 } }, context);
+            await app.triggers.onPostUpdate({ post: { id: post.id }, previousBody, author: { accountType: 1 } }, context);
         },
     };
 }

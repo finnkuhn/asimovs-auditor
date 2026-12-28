@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ORIGINAL_TEXTS, REASON_DEFAULTS, SETTINGS, TEXT_DEFAULTS, loadSettings } from "../src/settings.ts";
+import { ORIGINAL_TEXTS, REASON_DEFAULTS, SETTINGS, TEXT_DEFAULTS, changedSettings, loadSettings } from "../src/settings.ts";
 import { settingDefaults } from "./harness.ts";
 
 const load = (saved: Record<string, unknown>, subreddit = "selfhosted") => loadSettings({ getAll: async () => saved }, subreddit);
@@ -66,4 +66,10 @@ test("setting names are unique and every default is valid", () => {
     const names = fields(SETTINGS).map(f => f.name);
     assert.equal(new Set(names).size, names.length);
     for (const field of fields(SETTINGS)) assert.equal(field.onValidate?.({ value: field.defaultValue }), undefined, field.name);
+});
+
+test("changed settings are recognized, whatever format they're saved in", () => {
+    assert.deepEqual(changedSettings({}), []);
+    assert.deepEqual(changedSettings({ ...DEFAULTS, botActive: ["auto"], projectHosts: ["Codeberg", "GitHub", "GitLab"] }), []);
+    assert.deepEqual(changedSettings({ ...DEFAULTS, aiMode: ["ask"], minRepoAgeMonths: 6 }).sort(), ["aiMode", "minRepoAgeMonths"]);
 });
