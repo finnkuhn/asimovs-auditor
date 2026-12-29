@@ -1,7 +1,7 @@
-# Publishes a new (unlisted) Devvit version whenever app code lands on main: a direct push or a merged
-# pull request. The version is the latest published one, bumped by a patch (0.0.46 -> 0.0.47), and a
+# Publishes a new Devvit version whenever app code lands on main (a direct push or a merged pull request), and
+# asks Reddit to list it in the public App Directory. The version is the latest published one, bumped by a patch (0.0.46 -> 0.0.47), and a
 # GitHub Release "v0.0.47" is created for the commit afterwards.
-# "Run workflow" can publish a certain version instead, and list the app publicly.
+# "Run workflow" can publish a certain version instead, or one that isn't listed.
 # It only publishes. Installing the new version on r/selfhosted stays manual:
 #   npx devvit install selfhosted asimovs-auditor@<version>
 #
@@ -25,8 +25,8 @@ on:
       version:
         description: "Version, for example 1.0.0 (empty: the one in package.json, or the next patch version if that was released already)"
         type: string
-      public:
-        description: "Ask Reddit to list it in the App Directory, so any moderator can install it"
+      unlisted:
+        description: "Only for my own subreddits: don't ask Reddit to list this version in the App Directory"
         type: boolean
         default: false
 
@@ -73,14 +73,14 @@ jobs:
           DEVVIT_ALLOW_SOURCE_UPLOAD: "1"
           DEVVIT_DISABLE_METRICS: "1"
           WANTED_VERSION: ${{ inputs.version }}
-          PUBLIC: ${{ inputs.public }}
+          UNLISTED: ${{ inputs.unlisted }}
         run: |
           ARGS=(--bump patch)
           # A version in package.json that has no release yet is published as it is
           PACKAGE_VERSION=$(node -p "require('./package.json').version")
           if [ -z "$WANTED_VERSION" ] && [ -z "$(git ls-remote --tags origin "refs/tags/v$PACKAGE_VERSION")" ]; then WANTED_VERSION=$PACKAGE_VERSION; fi
           if [ -n "$WANTED_VERSION" ]; then ARGS=(--version "$WANTED_VERSION"); fi
-          if [ "$PUBLIC" = "true" ]; then ARGS+=(--public); fi
+          if [ "$UNLISTED" != "true" ]; then ARGS+=(--public); fi
           npx devvit publish "${ARGS[@]}" < /dev/null 2>&1 | tee publish.log
           VERSION=$(grep -oE 'Publishing version "[0-9]+\.[0-9]+\.[0-9]+"' publish.log | tail -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)
           if [ -z "$VERSION" ]; then
